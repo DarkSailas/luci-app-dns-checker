@@ -833,6 +833,35 @@ fo_count_fail() {
     echo "$n"
 }
 
+FO_HISTORY="$BACKUP_DIR/fail_history"
+FO_DEMOTE_24H=3
+FO_DEMOTE_72H=5
+
+fo_record_fail() {
+    local now cut url="$1"
+    [ -n "$url" ] || return 0
+    now=$(date +%s)
+    cut=$((now - 604800))
+    mkdir -p "$BACKUP_DIR"
+    if [ -f "$FO_HISTORY" ]; then
+        awk -F"|" -v c="$cut" '$1 >= c' "$FO_HISTORY" > "$FO_HISTORY.tmp" 2>/dev/null
+        mv -f "$FO_HISTORY.tmp" "$FO_HISTORY"
+    fi
+    echo "$now|$url" >> "$FO_HISTORY"
+}
+
+fo_is_demoted() {
+    local now c24 c72 url="$1"
+    [ -s "$FO_HISTORY" ] && [ -n "$url" ] || return 1
+    now=$(date +%s)
+    c24=$((now - 86400))
+    c72=$((now - 259200))
+    awk -F"|" -v u="$url" -v c24="$c24" -v c72="$c72" -v d24="$FO_DEMOTE_24H" -v d72="$FO_DEMOTE_72H" '
+        $2 == u && $1 >= c72 { n72++; if ($1 >= c24) n24++ }
+        END { exit !((n24 >= d24) || (n72 >= d72)) }
+    ' "$FO_HISTORY"
+}
+
 # The last line of defence: plain UDP servers inside Russia. The bootstrap server
 # goes first. They may lie about blocked names, but podkop answers those itself
 fo_reserve_list() {
@@ -939,6 +968,7 @@ action_failover_check() {
         rm -f "$STATE_DIR/both_down"
         echo "$cur" > "$STATE_DIR/primary_entry"
         if fo_switch; then
+            fo_record_fail "$p_server"
             if [ "$PK_TIER" = "reserve" ]; then
                 fo_count_fail >/dev/null
                 fo_log "Основной DNS $p_server и резервный $FO_SERVER не отвечают, включён запасной $PK_SERVER"
@@ -1087,7 +1117,7 @@ he|Hurricane Electric|https://ordns.he.net/dns-query|45.90.28.80|he
 xboxdns|XboxDNS|https://xbox-dns.ru/dns-query|195.208.5.1|xboxdns"
 # Never picked, ids separated by "|". Decided by the owner of the router: Yandex DNS is bad
 # for data-centre addresses, XboxDNS and foreign DoH (Cloudflare, Google, Quad9, DNS.SB, HE, OpenDNS, CleanBrowsing) are blocked by TSPPU in RU or filter traffic
-AP_EXCLUDE="yandex|xboxdns|cloudflare|google|quad9|dnssb|he|opendns|cleanbrowsing"
+AP_EXCLUDE="comss2|yandex|xboxdns|cloudflare|google|quad9|dnssb|he|opendns|cleanbrowsing"
 # NextDNS becomes the primary server only when no other one is good
 AP_LOW="nextdns"
 # A server is good when it answers this share of the queries, in percent
@@ -1241,7 +1271,9 @@ ap_run() {
         ap_log skip "Podkop не запущен, подбор пропущен"
         return 0
     fi
-    if [ -f "$STATE_DIR/active" ]; then
+    local p_cur_srv
+    p_cur_srv=$(uci -q get podkop.settings.dns_server)
+    if [ -f "$STATE_DIR/active" ] && ! fo_is_demoted "$p_cur_srv"; then
         ap_log skip "Вместо основного DNS сейчас работает резервный, подбор пропущен"
         return 0
     fi
@@ -1274,6 +1306,7 @@ ap_run() {
         [ "$med" -ge 0 ] && score=$(((3 * med + p90) / 4))
         low=0
         case " $AP_LOW " in *" $id "*) low=1 ;; esac
+        fo_is_demoted "$url" && low=2
         echo "$good|$score|$low|$id|$name|$url|$boot|$fam|$med|$pct"
     done < "$dir/list" > "$dir/res"
 
@@ -1285,19 +1318,19 @@ ap_run() {
         return 0
     fi
 
-    # the best primary server; NextDNS only when nothing else is good
-    local best b_score b_name b_url b_boot b_fam
+    # the best primary server; NextDNS only when nothing else is good, demoted servers go last
+    local best b_score b_low b_name b_url b_boot b_fam
     best=$(grep '^1|' "$dir/res" | sort -t'|' -k3,3n -k2,2n | head -n 1)
-    IFS='|' read -r good b_score low id b_name b_url b_boot b_fam med ok << EOF
+    IFS='|' read -r good b_score b_low id b_name b_url b_boot b_fam med ok << EOF
 $best
 EOF
     local b_id="$id"
 
     # the primary server at work now
-    local cur c_good=0 c_score=99999 c_ok=0 c_fam="" reason="" urgent=0
+    local cur c_good=0 c_score=99999 c_low=0 c_ok=0 c_fam="" reason="" urgent=0
     cur=$(awk -F'|' -v u="$p_server" '$6 == u' "$dir/res" | head -n 1)
     if [ -n "$cur" ]; then
-        IFS='|' read -r c_good c_score low id name url boot c_fam med c_ok << EOF
+        IFS='|' read -r c_good c_score c_low id name url boot c_fam med c_ok << EOF
 $cur
 EOF
     fi
@@ -1312,6 +1345,8 @@ EOF
         urgent=1
     elif [ "$p_server" = "$b_url" ]; then
         reason=""
+    elif [ "$c_low" -gt "$b_low" ]; then
+        reason="основной DNS $p_server нестабилен (частые сбои), приоритет понижен"
     elif [ "$c_good" -ne 1 ]; then
         reason="основной DNS $p_server отвечает не на все запросы ($c_ok%)"
     elif [ "$c_score" -gt $((b_score * AP_RATIO)) ] && [ $((c_score - b_score)) -ge "$AP_MIN_GAIN" ]; then

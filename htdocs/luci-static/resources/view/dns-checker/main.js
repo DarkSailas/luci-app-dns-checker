@@ -116,6 +116,7 @@ var CSS = [
 	'.dc-page .table { margin:0; width:100%; max-width:100%; }',
 	'.dc-page .table .th, .dc-page .table .td { padding:.3em .5em; font-size:12px; line-height:1.35; vertical-align:middle; }',
 	'.dc-page .table .th { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }',
+	'.dc-page .table .tr.table-titles .th { position:static !important; top:auto !important; z-index:auto !important; backdrop-filter:none !important; }',
 	'.dc-page .table .td { overflow-wrap:anywhere; }',
 	'.dc-page .btn { box-sizing:border-box; display:inline-flex; align-items:center; justify-content:center; height:26px !important; min-height:0 !important;',
 	'  margin:0 !important; padding:0 .8em !important; font-size:12px !important; font-weight:500 !important; line-height:1 !important; white-space:nowrap;',
