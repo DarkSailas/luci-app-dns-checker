@@ -5,7 +5,7 @@
 # Version: 1.3.3
 # ==============================================================================
 
-VERSION="1.3.3"
+VERSION="1.4.0"
 REPO_BASE="https://raw.githubusercontent.com/DarkSailas/luci-app-dns-checker/main"
 BACKUP_DIR="/etc/dns-checker"
 CONFIG_FILE="/etc/config/dns-checker"
@@ -862,6 +862,16 @@ fo_is_demoted() {
     ' "$FO_HISTORY"
 }
 
+# How many times the server failed during the last $2 seconds. Used by autopick:
+# a server that failed recently must not become the primary one just because of speed.
+fo_fails_recent() {
+    local url="$1" window="${2:-259200}" now cut
+    [ -s "$FO_HISTORY" ] || { echo 0; return; }
+    now=$(date +%s)
+    cut=$((now - window))
+    awk -F"|" -v u="$url" -v c="$cut" '$2 == u && $1 >= c { n++ } END { print n + 0 }' "$FO_HISTORY"
+}
+
 # The last line of defence: plain UDP servers inside Russia. The bootstrap server
 # goes first. They may lie about blocked names, but podkop answers those itself
 fo_reserve_list() {
@@ -1292,7 +1302,7 @@ ap_run() {
     wait
 
     # good|score|low|id|name|url|boot|fam|median|answered
-    local t ok med p90 hon good score low pct
+    local t ok med p90 hon good score low pct fail24
     while IFS='|' read -r id name url boot fam; do
         t=0; ok=0; med=-1; p90=-1; hon=no
         [ -s "$dir/$id.m" ] && read -r t ok med p90 hon < "$dir/$id.m"
@@ -1307,7 +1317,8 @@ ap_run() {
         low=0
         case " $AP_LOW " in *" $id "*) low=1 ;; esac
         fo_is_demoted "$url" && low=2
-        echo "$good|$score|$low|$id|$name|$url|$boot|$fam|$med|$pct"
+        fail24=$(fo_fails_recent "$url" 259200)
+        echo "$good|$score|$low|$id|$name|$url|$boot|$fam|$med|$pct|$fail24"
     done < "$dir/list" > "$dir/res"
 
     local top
@@ -1319,18 +1330,21 @@ ap_run() {
     fi
 
     # the best primary server; NextDNS only when nothing else is good, demoted servers go last
-    local best b_score b_low b_name b_url b_boot b_fam
-    best=$(grep '^1|' "$dir/res" | sort -t'|' -k3,3n -k2,2n | head -n 1)
-    IFS='|' read -r good b_score b_low id b_name b_url b_boot b_fam med ok << EOF
+    local best b_score b_low b_name b_url b_boot b_fam b_f24
+    # A server that failed during the last three days is ranked after a clean one,
+    # regardless of speed; the demotion flag is the next tie-breaker.
+    best=$(grep '^1|' "$dir/res" | awk -F'|' '{ print ($11 == 0 ? 0 : 1) "|" $0 }' | sort -t'|' -k1,1n -k4,4n -k3,3n | head -n 1 | cut -d'|' -f2-)
+    [ -n "$best" ] || best=$(grep '^1|' "$dir/res" | sort -t'|' -k3,3n -k2,2n | head -n 1)
+    IFS='|' read -r good b_score b_low id b_name b_url b_boot b_fam med ok b_f24 << EOF
 $best
 EOF
     local b_id="$id"
 
     # the primary server at work now
-    local cur c_good=0 c_score=99999 c_low=0 c_ok=0 c_fam="" reason="" urgent=0
+    local cur c_good=0 c_score=99999 c_low=0 c_ok=0 c_fam="" c_f24=0 reason="" urgent=0
     cur=$(awk -F'|' -v u="$p_server" '$6 == u' "$dir/res" | head -n 1)
     if [ -n "$cur" ]; then
-        IFS='|' read -r c_good c_score c_low id name url boot c_fam med c_ok << EOF
+        IFS='|' read -r c_good c_score c_low id name url boot c_fam med c_ok c_f24 << EOF
 $cur
 EOF
     fi
@@ -1349,8 +1363,9 @@ EOF
         reason="основной DNS $p_server нестабилен (частые сбои), приоритет понижен"
     elif [ "$c_good" -ne 1 ]; then
         reason="основной DNS $p_server отвечает не на все запросы ($c_ok%)"
-    elif [ "$c_score" -gt $((b_score * AP_RATIO)) ] && [ $((c_score - b_score)) -ge "$AP_MIN_GAIN" ]; then
-        reason="основной DNS $p_server: $c_score мс против $b_score мс у $b_name"
+    elif [ "$c_f24" -gt 0 ] && [ "$b_f24" -eq 0 ]; then
+        reason="основной DNS $p_server сбоил за последние 3 суток ($c_f24 раз), есть стабильный $b_name ($b_score мс)"
+        urgent=1
     fi
 
     # One line goes to the log at the end: kind (keep, pending, switch, error) and text
