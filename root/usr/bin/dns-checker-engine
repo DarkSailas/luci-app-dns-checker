@@ -1,0 +1,2350 @@
+#!/bin/sh
+# ==============================================================================
+# DNS Checker Engine for OpenWrt
+# High-performance DNS benchmarking, health check and configuration applicator
+# Version: 1.8.3
+# ==============================================================================
+
+VERSION="1.8.3"
+REPO_BASE="https://raw.githubusercontent.com/DarkSailas/luci-app-dns-checker/main"
+BACKUP_DIR="/etc/dns-checker"
+CONFIG_FILE="/etc/config/dns-checker"
+mkdir -p "$BACKUP_DIR"
+
+# Ensure config file exists
+[ -f "$CONFIG_FILE" ] || touch "$CONFIG_FILE"
+
+TEST_DOMAIN="google.com"
+
+# Failover: the daemon probes the primary DNS of podkop and, while it is silent,
+# puts the backup server into the running sing-box configuration
+STATE_DIR="/tmp/dns-checker"
+FO_INIT="/etc/init.d/dns-checker"
+FO_INIT_MARK="# dns-checker failover service 1"
+FO_INTERVAL=30
+FO_RETURN_CHECKS=10
+# Every switch restarts sing-box and breaks the open connections. After the second
+# failure of the primary server within a day the backup one stays until this hour
+FO_HOLD_FAILS=2
+FO_HOLD_HOUR=4
+# Servers that take over when both the primary and the backup one are silent
+FO_RESERVE="195.208.5.1 62.76.62.76"
+SB_CONFIG=$(uci -q get podkop.settings.config_path)
+[ -n "$SB_CONFIG" ] || SB_CONFIG="/etc/sing-box/config.json"
+
+is_ip() {
+    echo "$1" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$'
+}
+
+# Where to send a DoH or DoT probe. The resolver of the router goes through the DNS
+# in use, and a provider may answer with a stub for its own name (COMSS gives
+# 127.0.1.1), or podkop may give a fake address. Then the name is asked from the
+# bootstrap server; otherwise the name itself is kept
+bench_ip() {
+    local ip
+    ip=$(dig "$1" A +short +timeout=2 +tries=1 2>/dev/null | grep -E '^[0-9]+.[0-9]+.[0-9]+.[0-9]+$' | head -n 1)
+    case "$ip" in
+        ""|127.*|0.*|198.18.*|198.19.*) ;;
+        *) echo "$1"; return ;;
+    esac
+    ip=$(dig "@${2:-195.208.5.1}" "$1" A +short +timeout=2 +tries=1 2>/dev/null | grep -E '^[0-9]+.[0-9]+.[0-9]+.[0-9]+$' | head -n 1)
+    echo "${ip:-$1}"
+}
+
+# ------------------------------------------------------------------------------
+# Action: Benchmark all providers in parallel with 10-probe statistical averaging
+# ------------------------------------------------------------------------------
+metric_stats() {
+    local sent ok lo hi spread=0
+    read -r sent ok lo hi < "$1" || return
+    [ "$ok" -gt 0 ] && spread=$((hi - lo))
+    printf '"sent":%s,"ok":%s,"spread":%s,' "$sent" "$ok" "$spread"
+}
+
+history_save() (
+    local now dir="$STATE_DIR/history"
+    mkdir -p "$dir" || exit
+    now=$(date +%s)
+    awk -F'|' -v now="$now" 'NF==6 && $1~/^[a-zA-Z0-9_.-]+$/ && $3>0 {print now "|" $0}' "$1" > "$dir/$$.tmp"
+    mv "$dir/$$.tmp" "$dir/$now-$$.log"
+    ls -1t "$dir"/*.log | tail -n +65 | while read -r file; do rm -f "$file"; done
+)
+
+action_history() {
+    cat "$STATE_DIR"/history/*.log 2>/dev/null | awk -F'|' -v now="$(date +%s)" 'NF==7 && $1>=now-604800 && $1<=now' |
+        tail -n 1500 | jq -Rn '{rows:[inputs | split("|")]}'
+}
+
+site_ip() {
+    echo "$1" | awk -F. 'NF==4 {
+        for(i=1;i<=4;i++) if($i!~/^[0-9]+$/ || $i>255 || $i~/^0[0-9]/) exit 1
+        if(!$1 || $1==10 || $1==127 || $1>=224 || ($1==169 && $2==254) ||
+           ($1==172 && $2>=16 && $2<=31) || ($1==192 && ($2==168 || $2==0)) ||
+           ($1==100 && $2>=64 && $2<=127) || ($1==198 && ($2==18 || $2==19))) exit 1
+        valid=1
+    } END {exit !valid}'
+}
+
+action_site() {
+    local host="$1" proto="$2" addr="$3" boot="$4" ip answer code
+    case "$host" in *[!A-Za-z0-9.-]*|-*|.*|*..*|*.) return 1;; *.*) ;; *) return 1;; esac
+    case "$addr" in *[!A-Za-z0-9.:/_-]*|-*|"") return 1;; esac
+    fo_parse "$proto" "$addr"
+    case "$D_HOST" in -*|"") return 1;; esac
+    case "$D_PORT" in 53|443|853) ;; *) return 1;; esac
+    ip="$D_HOST"
+    if ! site_ip "$ip"; then
+        case "$boot" in *[!0-9.]*) return 1;; esac
+        site_ip "$boot" || return 1
+        ip=$(dig "@$boot" "$D_HOST" A +short +tries=1 +timeout=2 2>/dev/null | grep -E '^[0-9.]+$' | head -n1)
+        site_ip "$ip" || return 1
+    fi
+    case "$proto" in
+        udp) set -- ;;
+        doh) set -- "+https=$D_PATH" +tls-ca "+tls-hostname=$D_HOST" ;;
+        dot) set -- +tls +tls-ca "+tls-hostname=$D_HOST" ;;
+        *) return 1;;
+    esac
+    answer=$(dig "@$ip" -p "$D_PORT" "$host" A +short +tries=1 +timeout=3 "$@" 2>/dev/null | grep -E '^[0-9.]+$' | head -n1)
+    site_ip "$answer" || return 1
+    code=$(curl -q --noproxy '*' -sI --max-time 5 --resolve "$host:443:$answer" -o /dev/null -w '%{http_code}' "https://$host/")
+    printf '{"ip":"%s","http":"%s"}\n' "$answer" "$code"
+}
+
+action_test() {
+    local tmpdir
+    tmpdir=$(mktemp -d /tmp/dns-bench.XXXXXX)
+    local count=0
+
+    # 1. Built-in providers
+    for p in \
+      'pereval|Pereval|153.80.200.170|https://free.pereval.top/dns-query|free.pereval.top|195.208.5.1' \
+      'comss|COMSS One|83.220.169.155|https://dns.comss.one/dns-query|dns.comss.one|195.208.5.1' \
+      'comss2|COMSS Router|212.109.195.93|https://router.comss.one/dns-query|router.comss.one|195.208.5.1' \
+      'nextdns|NextDNS|45.90.28.80|https://dns.nextdns.io/dns-query|dns.nextdns.io|185.222.222.222' \
+      'adguard|AdGuard DNS|94.140.14.14|https://dns.adguard-dns.com/dns-query|dns.adguard-dns.com|45.90.28.80' \
+      'controld|Control D|76.76.2.0|https://freedns.controld.com/p0|p0.freedns.controld.com|45.90.28.80' \
+      'cleanbrowsing|CleanBrowsing|185.228.168.9|https://doh.cleanbrowsing.org/doh/security-filter/|security-filter-dns.cleanbrowsing.org|45.90.28.80' \
+      'opendns|OpenDNS|208.67.222.222|https://doh.opendns.com/dns-query|dns.opendns.com|45.90.28.80' \
+      'comodo|Comodo Secure|8.26.56.26|||195.208.5.1' \
+      'dnswatch|DNS.WATCH|84.200.69.80|||45.90.28.80' \
+      'cloudflare|Cloudflare|1.1.1.1|https://cloudflare-dns.com/dns-query|1.1.1.1|45.90.28.80' \
+      'google|Google Public|8.8.8.8|https://dns.google/dns-query|dns.google|45.90.28.80' \
+      'quad9|Quad9|9.9.9.9|https://dns.quad9.net/dns-query|dns.quad9.net|45.90.28.80' \
+      'dnssb|DNS.SB|185.222.222.222|https://doh.dns.sb/dns-query|dot.sb|45.90.28.80' \
+      'he|Hurricane Electric|74.82.42.42|https://ordns.he.net/dns-query|ordns.he.net|45.90.28.80' \
+      'skydns|SkyDNS|193.58.251.251|||195.208.5.1' \
+      'xboxdns|XboxDNS|0.0.0.0|https://xbox-dns.ru/dns-query|xbox-dns.ru|195.208.5.1' \
+      'yandex|Yandex DNS|77.88.8.8|https://common.dot.dns.yandex.net/dns-query|common.dot.dns.yandex.net|195.208.5.1'; do
+        count=$((count + 1))
+        (
+            IFS='|' read -r id name udp doh dot boot << EOF
+$p
+EOF
+            local pdir="$tmpdir/$count"
+            mkdir -p "$pdir"
+            name=$(echo "$name" | tr -d '\r\n"')
+
+            # Static / fast POP detection
+            local loc="Anycast"
+            case "$id" in
+                cloudflare) loc="RU MSK" ;;
+                yandex|comss|comss2|skydns|xboxdns) loc="RU MSK" ;;
+                google) loc="Anycast" ;;
+                quad9) loc="FI HEL" ;;
+                adguard) loc="SE ARN" ;;
+                nextdns) loc="RU MSK" ;;
+                controld) loc="ROU BUH" ;;
+                cleanbrowsing) loc="Anycast" ;;
+                opendns) loc="Anycast" ;;
+                comodo) loc="Anycast" ;;
+                dnswatch) loc="DE FRA" ;;
+                *) loc="Anycast" ;;
+            esac
+
+            # Hijacking canary check (verified: only flags if answered with fake IP)
+            local is_hijacked="false"
+            if [ -n "$udp" ] && [ "$udp" != "0.0.0.0" ]; then
+                local canary_ip
+                canary_ip=$(dig "@$udp" dns.google +short +timeout=1 +tries=1 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1)
+                if [ -n "$canary_ip" ]; then
+                    if [ "$canary_ip" != "8.8.8.8" ] && [ "$canary_ip" != "8.8.4.4" ]; then
+                        is_hijacked="true"
+                    fi
+                fi
+                # youtube.com exists for every honest server; "no such name" means the
+                # answer was replaced on the way or the server itself censors
+                if [ "$is_hijacked" = "false" ] && dig "@$udp" youtube.com A +timeout=1 +tries=1 2>/dev/null | grep -q 'status: NXDOMAIN'; then
+                    is_hijacked="true"
+                fi
+            fi
+
+            # Protocol 1: UDP (10 probes in parallel)
+            (
+                local u_sum=0 u_cnt=0 u_n=0 u_min=999999 u_max=0
+                if [ -n "$udp" ] && [ "$udp" != "0.0.0.0" ]; then
+                    for i in 1 2 3 4 5 6 7 8 9 10; do
+                        u_n=$i
+                        out=$(dig "@$udp" "$TEST_DOMAIN" +timeout=1 +tries=1 2>/dev/null)
+                        if echo "$out" | grep -q 'status: NOERROR'; then
+                            ms=$(echo "$out" | awk -F': ' '/Query time/ {gsub(/[^0-9]/,"",$2); print $2}')
+                            [ -z "$ms" ] && ms=0
+                            u_sum=$((u_sum + ms))
+                            u_cnt=$((u_cnt + 1))
+                            [ "$ms" -lt "$u_min" ] && u_min=$ms
+                            [ "$ms" -gt "$u_max" ] && u_max=$ms
+                        elif [ "$u_cnt" -eq 0 ] && [ "$i" -ge 2 ]; then
+                            break
+                        fi
+                    done
+                fi
+                echo "$u_n $u_cnt $u_min $u_max" > "$pdir/udp.stats"
+                [ "$u_cnt" -gt 0 ] && echo $((u_sum / u_cnt)) > "$pdir/udp" || echo "-1" > "$pdir/udp"
+            ) &
+
+            # Protocol 2: DoH (10 probes in parallel)
+            (
+                local d_sum=0 d_cnt=0 d_n=0 d_min=999999 d_max=0
+                if [ -n "$doh" ] && [ "$doh" != "none" ]; then
+                    local host path
+                    host=$(echo "$doh" | awk -F[/:] '{print $4}')
+                    path="/$(echo "$doh" | cut -d'/' -f4-)"
+                    local hip
+                    hip=$(bench_ip "$host" "$boot")
+                    for i in 1 2 3 4 5 6 7 8 9 10; do
+                        d_n=$i
+                        out_curl=$(curl -s -o /dev/null -w "%{http_code} %{time_appconnect} %{time_total}" --connect-timeout 2 --max-time 3 $(is_ip "$hip" && echo "--resolve $host:443:$hip") "$doh?dns=AAABAAABAAAAAAAAA3d3dwZnb29nbGUDY29tAAABAAE" -H "accept: application/dns-message" 2>/dev/null)
+                        case "$out_curl" in
+                            "200 "*)
+                                ms=$(echo "$out_curl" | awk '{print int(($3 - $2) * 1000)}')
+                                [ -z "$ms" ] && ms=0
+                                d_sum=$((d_sum + ms))
+                                d_cnt=$((d_cnt + 1))
+                            [ "$ms" -lt "$d_min" ] && d_min=$ms
+                            [ "$ms" -gt "$d_max" ] && d_max=$ms
+                                ;;
+                            *)
+                                if [ "$d_cnt" -eq 0 ] && [ "$i" -ge 2 ]; then
+                                    break
+                                fi
+                                ;;
+                        esac
+                    done
+                fi
+                echo "$d_n $d_cnt $d_min $d_max" > "$pdir/doh.stats"
+                [ "$d_cnt" -gt 0 ] && echo $((d_sum / d_cnt)) > "$pdir/doh" || echo "-1" > "$pdir/doh"
+            ) &
+
+            # Protocol 3: DoT (10 probes in parallel)
+            (
+                local t_sum=0 t_cnt=0 t_n=0 t_min=999999 t_max=0
+                if [ -n "$dot" ] && [ "$dot" != "none" ]; then
+                    local tip
+                    tip=$(bench_ip "$dot" "$boot")
+                    for i in 1 2 3 4 5 6 7 8 9 10; do
+                        t_n=$i
+                        out=$(dig "@$tip" "$TEST_DOMAIN" +tls +tls-ca "+tls-hostname=$dot" +timeout=1 +tries=1 2>/dev/null)
+                        if echo "$out" | grep -q 'status: NOERROR'; then
+                            ms=$(echo "$out" | awk -F': ' '/Query time/ {gsub(/[^0-9]/,"",$2); print $2}')
+                            [ -z "$ms" ] && ms=0
+                            t_sum=$((t_sum + ms))
+                            t_cnt=$((t_cnt + 1))
+                            [ "$ms" -lt "$t_min" ] && t_min=$ms
+                            [ "$ms" -gt "$t_max" ] && t_max=$ms
+                        elif [ "$t_cnt" -eq 0 ] && [ "$i" -ge 2 ]; then
+                            break
+                        fi
+                    done
+                fi
+                echo "$t_n $t_cnt $t_min $t_max" > "$pdir/dot.stats"
+                [ "$t_cnt" -gt 0 ] && echo $((t_sum / t_cnt)) > "$pdir/dot" || echo "-1" > "$pdir/dot"
+            ) &
+
+            wait
+
+            local u_ms d_ms t_ms
+            u_ms=$(cat "$pdir/udp" 2>/dev/null || echo -1)
+            d_ms=$(cat "$pdir/doh" 2>/dev/null || echo -1)
+            t_ms=$(cat "$pdir/dot" 2>/dev/null || echo -1)
+
+            cat << EOF > "$tmpdir/$count.json"
+{
+  "id": "$id",
+  "name": "$name",
+  "location": "$loc",
+  "hijacked": $is_hijacked,
+  "udp": { "address": "$udp", "latency": $u_ms, $(metric_stats "$pdir/udp.stats") "status": $([ "$u_ms" -ge 0 ] && echo '"ok"' || echo '"error"') },
+  "doh": { "address": "$doh", "latency": $d_ms, $(metric_stats "$pdir/doh.stats") "status": $([ "$d_ms" -ge 0 ] && echo '"ok"' || echo '"error"') },
+  "dot": { "address": "$dot", "latency": $t_ms, $(metric_stats "$pdir/dot.stats") "status": $([ "$t_ms" -ge 0 ] && echo '"ok"' || echo '"error"') },
+  "bootstrap": "$boot"
+}
+EOF
+        ) &
+        if [ $((count % 2)) -eq 0 ]; then wait; fi
+    done
+
+    # 2. Append custom providers
+    if [ -s "$CONFIG_FILE" ]; then
+        local c_sections
+        c_sections=$(uci -q show dns-checker | grep '=custom_dns' | cut -d'.' -f2 | cut -d'=' -f1)
+        for s in $c_sections; do
+            count=$((count + 1))
+            (
+                local c_name c_udp c_doh c_dot c_boot
+                c_name=$(uci -q get "dns-checker.$s.name" || echo "$s")
+                c_name=$(echo "$c_name" | tr -d '\r\n"')
+                c_udp=$(uci -q get "dns-checker.$s.udp" || echo "")
+                c_doh=$(uci -q get "dns-checker.$s.doh" || echo "")
+                c_dot=$(uci -q get "dns-checker.$s.dot" || echo "")
+                c_boot=$(uci -q get "dns-checker.$s.boot" || echo "195.208.5.1")
+
+                local pdir="$tmpdir/$count"
+                mkdir -p "$pdir"
+
+                (
+                    local u_sum=0 u_cnt=0 u_n=0 u_min=999999 u_max=0
+                    if [ -n "$c_udp" ] && [ "$c_udp" != "0.0.0.0" ]; then
+                        for i in 1 2 3 4 5 6 7 8 9 10; do
+                            u_n=$i
+                            out=$(dig "@$c_udp" "$TEST_DOMAIN" +timeout=1 +tries=1 2>/dev/null)
+                            if echo "$out" | grep -q 'status: NOERROR'; then
+                                ms=$(echo "$out" | awk -F': ' '/Query time/ {gsub(/[^0-9]/,"",$2); print $2}')
+                                [ -z "$ms" ] && ms=0
+                                u_sum=$((u_sum + ms))
+                                u_cnt=$((u_cnt + 1))
+                            [ "$ms" -lt "$u_min" ] && u_min=$ms
+                            [ "$ms" -gt "$u_max" ] && u_max=$ms
+                            elif [ "$u_cnt" -eq 0 ] && [ "$i" -ge 2 ]; then
+                                break
+                            fi
+                        done
+                    fi
+                    echo "$u_n $u_cnt $u_min $u_max" > "$pdir/udp.stats"
+                [ "$u_cnt" -gt 0 ] && echo $((u_sum / u_cnt)) > "$pdir/udp" || echo "-1" > "$pdir/udp"
+                ) &
+
+                (
+                    local d_sum=0 d_cnt=0 d_n=0 d_min=999999 d_max=0
+                    if [ -n "$c_doh" ]; then
+                        local host path
+                        host=$(echo "$c_doh" | awk -F[/:] '{print $4}')
+                        path="/$(echo "$c_doh" | cut -d'/' -f4-)"
+                        local hip
+                        hip=$(bench_ip "$host" "$c_boot")
+                        for i in 1 2 3 4 5 6 7 8 9 10; do
+                            d_n=$i
+                            out_curl=$(curl -s -o /dev/null -w "%{http_code} %{time_appconnect} %{time_total}" --connect-timeout 2 --max-time 3 $(is_ip "$hip" && echo "--resolve $host:443:$hip") "$c_doh?dns=AAABAAABAAAAAAAAA3d3dwZnb29nbGUDY29tAAABAAE" -H "accept: application/dns-message" 2>/dev/null)
+                            case "$out_curl" in
+                                "200 "*)
+                                    ms=$(echo "$out_curl" | awk '{print int(($3 - $2) * 1000)}')
+                                    [ -z "$ms" ] && ms=0
+                                    d_sum=$((d_sum + ms))
+                                    d_cnt=$((d_cnt + 1))
+                            [ "$ms" -lt "$d_min" ] && d_min=$ms
+                            [ "$ms" -gt "$d_max" ] && d_max=$ms
+                                    ;;
+                                *)
+                                    if [ "$d_cnt" -eq 0 ] && [ "$i" -ge 2 ]; then
+                                        break
+                                    fi
+                                    ;;
+                            esac
+                        done
+                    fi
+                    echo "$d_n $d_cnt $d_min $d_max" > "$pdir/doh.stats"
+                [ "$d_cnt" -gt 0 ] && echo $((d_sum / d_cnt)) > "$pdir/doh" || echo "-1" > "$pdir/doh"
+                ) &
+
+                (
+                    local t_sum=0 t_cnt=0 t_n=0 t_min=999999 t_max=0
+                    if [ -n "$c_dot" ]; then
+                        local tip
+                        tip=$(bench_ip "$c_dot" "$c_boot")
+                        for i in 1 2 3 4 5 6 7 8 9 10; do
+                            t_n=$i
+                            out=$(dig "@$tip" "$TEST_DOMAIN" +tls +tls-ca "+tls-hostname=$c_dot" +timeout=1 +tries=1 2>/dev/null)
+                            if echo "$out" | grep -q 'status: NOERROR'; then
+                                ms=$(echo "$out" | awk -F': ' '/Query time/ {gsub(/[^0-9]/,"",$2); print $2}')
+                                [ -z "$ms" ] && ms=0
+                                t_sum=$((t_sum + ms))
+                                t_cnt=$((t_cnt + 1))
+                            [ "$ms" -lt "$t_min" ] && t_min=$ms
+                            [ "$ms" -gt "$t_max" ] && t_max=$ms
+                            elif [ "$t_cnt" -eq 0 ] && [ "$i" -ge 2 ]; then
+                                break
+                            fi
+                        done
+                    fi
+                    echo "$t_n $t_cnt $t_min $t_max" > "$pdir/dot.stats"
+                [ "$t_cnt" -gt 0 ] && echo $((t_sum / t_cnt)) > "$pdir/dot" || echo "-1" > "$pdir/dot"
+                ) &
+
+                wait
+
+                local u_ms d_ms t_ms
+                u_ms=$(cat "$pdir/udp" 2>/dev/null || echo -1)
+                d_ms=$(cat "$pdir/doh" 2>/dev/null || echo -1)
+                t_ms=$(cat "$pdir/dot" 2>/dev/null || echo -1)
+
+                cat << EOF > "$tmpdir/$count.json"
+{
+  "id": "$s",
+  "name": "$c_name",
+  "location": "Custom",
+  "hijacked": false,
+  "udp": { "address": "$c_udp", "latency": $u_ms, $(metric_stats "$pdir/udp.stats") "status": $([ "$u_ms" -ge 0 ] && echo '"ok"' || echo '"error"') },
+  "doh": { "address": "$c_doh", "latency": $d_ms, $(metric_stats "$pdir/doh.stats") "status": $([ "$d_ms" -ge 0 ] && echo '"ok"' || echo '"error"') },
+  "dot": { "address": "$c_dot", "latency": $t_ms, $(metric_stats "$pdir/dot.stats") "status": $([ "$t_ms" -ge 0 ] && echo '"ok"' || echo '"error"') },
+  "bootstrap": "$c_boot"
+}
+EOF
+            ) &
+            if [ $((count % 2)) -eq 0 ]; then wait; fi
+        done
+    fi
+
+    wait
+
+    {
+    local first=1
+    echo "{\"timestamp\": $(date +%s), \"probes\": 10, \"providers\": ["
+    for f in $(ls "$tmpdir"/*.json 2>/dev/null | sort -n); do
+        [ $first -eq 0 ] && echo ","
+        cat "$f"
+        first=0
+    done
+    echo "]}"
+    } > "$tmpdir/result"
+    jq -r '.providers[] as $p | ["udp","doh","dot"][] as $k | $p[$k] | select(.sent>0) | [$p.id,$k,.sent,.ok,.latency,.spread] | join("|")' "$tmpdir/result" > "$tmpdir/rows"
+    history_save "$tmpdir/rows"
+    cat "$tmpdir/result"
+    rm -rf "$tmpdir"
+}
+
+# ------------------------------------------------------------------------------
+# Action: Real DNS Leak Test (Identifying outgoing resolver)
+# ------------------------------------------------------------------------------
+action_leak_test() {
+    local ext_ip=""
+    ext_ip=$(dig +short whoami.akamai.net 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1)
+
+    if [ -z "$ext_ip" ]; then
+        ext_ip=$(dig +short TXT o-o.myaddr.l.google.com @ns1.google.com 2>/dev/null | tr -d '"' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1)
+    fi
+
+    if [ -z "$ext_ip" ]; then
+        ext_ip="127.0.0.1"
+    fi
+
+    local provider_name="Неизвестный резолвер"
+    local secure=1
+
+    case "$ext_ip" in
+        83.220.169.*|212.109.195.*) provider_name="COMSS One" ;;
+        77.88.*) provider_name="Yandex DNS" ;;
+        45.90.*) provider_name="NextDNS" ;;
+        94.140.*) provider_name="AdGuard DNS" ;;
+        76.76.*) provider_name="Control D" ;;
+        185.228.168.*|185.228.169.*) provider_name="CleanBrowsing" ;;
+        208.67.*) provider_name="OpenDNS" ;;
+        8.26.*|8.20.*) provider_name="Comodo Secure" ;;
+        84.200.*) provider_name="DNS.WATCH" ;;
+        1.1.1.*|172.64.*|162.158.*) provider_name="Cloudflare DNS" ;;
+        8.8.*|172.217.*|142.250.*|66.249.*) provider_name="Google Public DNS" ;;
+        9.9.*|149.112.*) provider_name="Quad9 DNS" ;;
+        *) provider_name="Внешний узел ($ext_ip)" ;;
+    esac
+
+    cat << EOF
+{
+  "status": "ok",
+  "resolver_ip": "$ext_ip",
+  "provider": "$provider_name",
+  "secure": $secure
+}
+EOF
+}
+
+# ------------------------------------------------------------------------------
+# Action: Custom DNS management (add / delete)
+# ------------------------------------------------------------------------------
+action_add_custom() {
+    local id="$1"
+    local name="$2"
+    local udp="$3"
+    local doh="$4"
+    local dot="$5"
+    local boot="$6"
+
+    [ -z "$id" ] && id="custom_$(date +%s)"
+    [ -z "$boot" ] && boot="195.208.5.1"
+
+    uci set "dns-checker.$id=custom_dns"
+    uci set "dns-checker.$id.name=$name"
+    [ -n "$udp" ] && uci set "dns-checker.$id.udp=$udp"
+    [ -n "$doh" ] && uci set "dns-checker.$id.doh=$doh"
+    [ -n "$dot" ] && uci set "dns-checker.$id.dot=$dot"
+    uci set "dns-checker.$id.boot=$boot"
+    uci commit dns-checker
+
+    echo "{\"status\": \"ok\", \"message\": \"Кастомный DNS успешно добавлен\", \"id\": \"$id\"}"
+}
+
+action_del_custom() {
+    local id="$1"
+    if [ -n "$id" ]; then
+        uci -q del "dns-checker.$id"
+        uci commit dns-checker
+        echo "{\"status\": \"ok\", \"message\": \"Кастомный DNS удален\"}"
+    else
+        echo "{\"status\": \"error\", \"message\": \"ID не указан\"}"
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# Action: Check for update on GitHub
+# ------------------------------------------------------------------------------
+version_newer() {
+    awk -v latest="$1" -v current="$2" 'BEGIN {
+        split(latest, a, "[.]")
+        split(current, b, "[.]")
+        for (i = 1; i <= 3; i++)
+            if (a[i]+0 != b[i]+0) exit !(a[i]+0 > b[i]+0)
+        exit 1
+    }'
+}
+
+action_check_update() {
+    local remote_ver
+    remote_ver=$(curl -sSL --max-time 4 "$REPO_BASE/root/usr/bin/dns-checker-engine" 2>/dev/null | grep '^VERSION=' | head -n 1 | cut -d'"' -f2)
+    printf '%s\n' "$remote_ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || remote_ver="$VERSION"
+
+    local has_upd="false"
+    version_newer "$remote_ver" "$VERSION" && has_upd="true"
+
+    cat << EOF
+{
+  "local_version": "$VERSION",
+  "remote_version": "$remote_ver",
+  "has_update": $has_upd
+}
+EOF
+}
+
+# ------------------------------------------------------------------------------
+# Action: the benchmark in the background. It takes 20-25 s, LuCI drops a call
+# after 20 s, so the page starts it here and polls test_result
+# ------------------------------------------------------------------------------
+BENCH_OUT="$STATE_DIR/bench.json"
+BENCH_PID="$STATE_DIR/bench.pid"
+
+bench_running() {
+    local pid
+    pid=$(cat "$BENCH_PID" 2>/dev/null)
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+# Leave room for routing and the regular failover probe.
+measurement_room() {
+    local key available unit
+    while read -r key available unit; do
+        if [ "$key" = MemAvailable: ]; then
+            [ "$available" -ge 16384 ]
+            return
+        fi
+    done < /proc/meminfo
+    return 0
+}
+
+measurement_busy() {
+    echo '{"status":"error","message":"Замер отложен. Уже идёт другая проверка или доступно менее 16 МиБ памяти."}'
+}
+
+action_test_start() {
+    if ap_running || ! measurement_room; then measurement_busy; return 0; fi
+    mkdir -p "$STATE_DIR"
+    if bench_running; then
+        echo '{"status": "running"}'
+        return 0
+    fi
+    rm -f "$BENCH_OUT" "$BENCH_OUT.tmp"
+    (
+        "$0" test > "$BENCH_OUT.tmp" 2>/dev/null
+        mv -f "$BENCH_OUT.tmp" "$BENCH_OUT"
+        rm -f "$BENCH_PID"
+    ) < /dev/null > /dev/null 2>&1 &
+    echo $! > "$BENCH_PID"
+    echo '{"status": "started"}'
+}
+
+action_test_result() {
+    if [ -s "$BENCH_OUT" ]; then
+        cat "$BENCH_OUT"
+    elif bench_running; then
+        echo '{"status": "running"}'
+    else
+        echo '{"status": "none"}'
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# Action: Current system status (Checking sing-box daemon process & configs)
+# ------------------------------------------------------------------------------
+# Podkop LuCI stores host[:port][/path]. Keep full URLs for probes and history.
+pk_address() {
+    case "$1" in
+        doh) printf '%s\n' "${2#https://}" ;;
+        *) printf '%s\n' "$2" ;;
+    esac
+}
+
+pk_url() {
+    case "$1:$2" in
+        doh:|doh:https://*) ;;
+        doh:*) printf 'https://%s\n' "$2"; return ;;
+    esac
+    printf '%s\n' "$2"
+}
+
+action_status() {
+    local podkop_running=0
+    if pidof sing-box >/dev/null 2>&1 || pgrep -f sing-box >/dev/null 2>&1; then
+        podkop_running=1
+    elif [ -x /usr/bin/podkop ] && /usr/bin/podkop get_sing_box_status 2>/dev/null | grep -q '"running":1'; then
+        podkop_running=1
+    elif /etc/init.d/podkop status 2>/dev/null | grep -q "running"; then
+        podkop_running=1
+    fi
+
+    local pk_type pk_server pk_backup_type pk_backup pk_boot
+    pk_type=$(uci -q get podkop.settings.dns_type || echo "udp")
+    pk_server=$(uci -q get podkop.settings.dns_server || echo "")
+    pk_server=$(pk_url "$pk_type" "$pk_server")
+    pk_boot=$(uci -q get podkop.settings.bootstrap_dns_server || echo "195.208.5.1")
+
+    local wan_dns
+    wan_dns=$(uci -q get network.wan.dns || echo "")
+
+    local custom_json=""
+    if [ -s "$CONFIG_FILE" ]; then
+        local c_sections
+        c_sections=$(uci -q show dns-checker | grep '=custom_dns' | cut -d'.' -f2 | cut -d'=' -f1)
+        local c_first=1
+        for s in $c_sections; do
+            local c_name c_udp c_doh c_dot c_boot
+            c_name=$(uci -q get "dns-checker.$s.name" || echo "$s")
+            c_name=$(echo "$c_name" | tr -d '\r\n"')
+            c_udp=$(uci -q get "dns-checker.$s.udp" || echo "")
+            c_doh=$(uci -q get "dns-checker.$s.doh" || echo "")
+            c_dot=$(uci -q get "dns-checker.$s.dot" || echo "")
+            c_boot=$(uci -q get "dns-checker.$s.boot" || echo "195.208.5.1")
+            [ $c_first -eq 0 ] && custom_json="$custom_json,"
+            custom_json="$custom_json{\"id\":\"$s\",\"name\":\"$c_name\",\"udp\":\"$c_udp\",\"doh\":\"$c_doh\",\"dot\":\"$c_dot\",\"boot\":\"$c_boot\"}"
+            c_first=0
+        done
+    fi
+
+    # the page is opened after an update made by an older engine: bring the service up
+    fo_locked fo_setup >/dev/null 2>&1 || fo_read
+    pk_backup_type="$FO_TYPE"
+    pk_backup="$FO_SERVER"
+    [ -n "$pk_backup_type" ] || pk_backup_type="udp"
+
+    local fo_hold="false" fo_tier fo_asrv
+    fo_tier=$(cat "$STATE_DIR/tier" 2>/dev/null || echo "backup")
+    fo_asrv=$(cat "$STATE_DIR/active_server" 2>/dev/null)
+    [ -f "$STATE_DIR/hold" ] && fo_hold="true"
+    local fo_enabled="false" fo_running="false" fo_active="false" fo_since=0 fo_last=0 fo_primary="null" fo_ev_time=0 fo_ev=""
+    [ -n "$FO_SERVER" ] && fo_enabled="true"
+    [ -x "$FO_INIT" ] && "$FO_INIT" running 2>/dev/null && fo_running="true"
+    if [ -f "$STATE_DIR/active" ]; then
+        fo_active="true"
+        fo_since=$(cat "$STATE_DIR/active" 2>/dev/null)
+    fi
+    fo_last=$(cat "$STATE_DIR/last_check" 2>/dev/null)
+    case "$(cat "$STATE_DIR/primary_state" 2>/dev/null)" in
+        ok) fo_primary="true" ;;
+        fail) fo_primary="false" ;;
+    esac
+    if [ -f "$STATE_DIR/last_event" ]; then
+        fo_ev_time=$(cut -d' ' -f1 "$STATE_DIR/last_event")
+        fo_ev=$(cut -d' ' -f2- "$STATE_DIR/last_event" | tr -d '"\\\r\n')
+    fi
+
+    local ap_en ap_time ap_run="false" ap_pend="" ap_log_json=""
+    ap_en=$(uci -q get dns-checker.autopick.enabled || echo 0)
+    ap_time=$(uci -q get dns-checker.autopick.time || echo "$AP_TIME_DEFAULT")
+    ap_running && ap_run="true"
+    [ -f "$AP_PENDING" ] && ap_pend=$(cut -d'|' -f2 "$AP_PENDING" | tr -d '"\\\r\n')
+    [ -f "$AP_LOG" ] && ap_log_json=$(tail -n 10 "$AP_LOG" | awk -F'|' '
+        NF >= 3 { printf "%s{\"time\":%d,\"kind\":\"%s\",\"text\":\"%s\"}", (n++ ? "," : ""), $1, $2, $3 }')
+
+    cat << EOF
+{
+  "version": "$VERSION",
+  "podkop_running": $podkop_running,
+  "podkop": {
+    "dns_type": "$pk_type",
+    "dns_server": "$pk_server",
+    "backup_dns_type": "$pk_backup_type",
+    "backup_dns_server": "$pk_backup",
+    "bootstrap_dns_server": "$pk_boot"
+  },
+  "failover": {
+    "enabled": $fo_enabled,
+    "running": $fo_running,
+    "active": $fo_active,
+    "hold": $fo_hold,
+    "tier": "$fo_tier",
+    "active_server": "$fo_asrv",
+    "reserve": "$(if [ "$pk_type" = udp ]; then echo $(fo_reserve_list); fi)",
+    "hold_hour": $FO_HOLD_HOUR,
+    "since": ${fo_since:-0},
+    "last_check": ${fo_last:-0},
+    "health": $(fo_summary),
+    "primary_ok": $fo_primary,
+    "interval": $FO_INTERVAL,
+    "event_time": ${fo_ev_time:-0},
+    "event": "$fo_ev"
+  },
+  "autopick": {
+    "enabled": $([ "$ap_en" = "1" ] && echo true || echo false),
+    "time": "$ap_time",
+    "running": $ap_run,
+    "pending": "$ap_pend",
+    "log": [$ap_log_json]
+  },
+  "router_wan_dns": "$wan_dns",
+  "custom_providers": [$custom_json],
+  "has_backup": $([ -f "$BACKUP_DIR/initial_backup.tar.gz" ] && echo "true" || echo "false")
+}
+EOF
+}
+
+# ------------------------------------------------------------------------------
+# Action: Save initial backup if not present
+# ------------------------------------------------------------------------------
+action_backup() {
+    if [ ! -f "$BACKUP_DIR/initial_backup.tar.gz" ]; then
+        tar -czf "$BACKUP_DIR/initial_backup.tar.gz" \
+            /etc/config/podkop \
+            /etc/config/network \
+            /etc/config/dhcp \
+            /etc/config/dns-checker 2>/dev/null
+        echo '{"status": "ok", "message": "Initial backup created"}'
+    else
+        echo '{"status": "ok", "message": "Initial backup already exists"}'
+    fi
+}
+
+# Only the configuration files are taken out of an archive. Archives made by the
+# versions before 1.2.0 also hold /usr/bin/podkop, and unpacking that file would put
+# an old podkop script over the installed one
+restore_configs() {
+    local m
+    for m in etc/config/podkop etc/config/network etc/config/dhcp etc/config/dns-checker; do
+        tar -xzf "$1" -C / "$m" 2>/dev/null
+    done
+}
+
+# ------------------------------------------------------------------------------
+# Action: Restore initial backup
+# ------------------------------------------------------------------------------
+action_restore() {
+    if [ -f "$BACKUP_DIR/initial_backup.tar.gz" ]; then
+        restore_configs "$BACKUP_DIR/initial_backup.tar.gz"
+        /etc/init.d/dnsmasq restart >/dev/null 2>&1
+        /etc/init.d/podkop restart >/dev/null 2>&1
+        fo_setup >/dev/null 2>&1
+        fo_rollback_check "$(uci -q get podkop.settings.dns_type)" "$(uci -q get podkop.settings.dns_server)" || return 1
+        echo '{"status": "ok", "message": "Configuration restored from backup"}'
+    else
+        echo '{"status": "error", "message": "Backup file not found"}'
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# Action: Self-Update from GitHub repository
+# ------------------------------------------------------------------------------
+action_update() {
+    local tmp_dir
+    tmp_dir=$(mktemp -d /tmp/dns-update.XXXXXX)
+
+    curl -sSL "$REPO_BASE/root/usr/bin/dns-checker-engine" -o "$tmp_dir/dns-checker-engine"
+    curl -sSL "$REPO_BASE/root/usr/share/luci/menu.d/luci-app-dns-checker.json" -o "$tmp_dir/luci-app-dns-checker.json"
+    curl -sSL "$REPO_BASE/root/usr/share/rpcd/acl.d/luci-app-dns-checker.json" -o "$tmp_dir/luci-app-dns-checker.json.acl"
+    curl -sSL "$REPO_BASE/htdocs/luci-static/resources/view/dns-checker/main.js" -o "$tmp_dir/main.js"
+    curl -sSL "$REPO_BASE/htdocs/luci-static/resources/view/dns-checker/index.js" -o "$tmp_dir/index.js"
+    curl -sSL "$REPO_BASE/uninstall.sh" -o "$tmp_dir/uninstall.sh"
+    curl -sSL "$REPO_BASE/update.sh" -o "$tmp_dir/update.sh"
+
+    if [ -s "$tmp_dir/dns-checker-engine" ] && [ -s "$tmp_dir/main.js" ]; then
+        cp -f "$tmp_dir/dns-checker-engine" /usr/bin/dns-checker-engine.new
+        chmod 755 /usr/bin/dns-checker-engine.new
+        mv -f /usr/bin/dns-checker-engine.new /usr/bin/dns-checker-engine
+
+        cp -f "$tmp_dir/luci-app-dns-checker.json" /usr/share/luci/menu.d/luci-app-dns-checker.json
+        cp -f "$tmp_dir/luci-app-dns-checker.json.acl" /usr/share/rpcd/acl.d/luci-app-dns-checker.json
+        chmod 644 /usr/share/luci/menu.d/luci-app-dns-checker.json /usr/share/rpcd/acl.d/luci-app-dns-checker.json
+
+        cp -f "$tmp_dir/main.js" /www/luci-static/resources/view/dns-checker/main.js
+        cp -f "$tmp_dir/index.js" /www/luci-static/resources/view/dns-checker/index.js
+        chmod 644 /www/luci-static/resources/view/dns-checker/*.js
+
+        cp -f "$tmp_dir/uninstall.sh" "$BACKUP_DIR/uninstall.sh" 2>/dev/null || true
+        cp -f "$tmp_dir/update.sh" "$BACKUP_DIR/update.sh" 2>/dev/null || true
+        chmod 755 "$BACKUP_DIR/uninstall.sh" "$BACKUP_DIR/update.sh" 2>/dev/null || true
+
+        rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache*
+        /etc/init.d/rpcd restart >/dev/null 2>&1 || true
+        /etc/init.d/uhttpd restart >/dev/null 2>&1 || true
+
+        rm -rf "$tmp_dir"
+        /usr/bin/dns-checker-engine failover_setup restart >/dev/null 2>&1 || true
+        echo '{"status": "ok", "message": "DNS Checker successfully updated to latest release."}'
+    else
+        rm -rf "$tmp_dir"
+        echo '{"status": "error", "message": "Failed to download update from GitHub."}'
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# Failover of the podkop DNS
+# ------------------------------------------------------------------------------
+is_ip() {
+    echo "$1" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'
+}
+
+fo_log() {
+    local msg
+    msg=$(printf "%s" "$1" | sed -E 's#(https?|tls)://[^ ]+#DNS#g' | cut -c1-240)
+    logger -t dns-checker "$msg"
+    mkdir -p "$STATE_DIR"
+    echo "$(date +%s) $msg" > "$STATE_DIR/last_event"
+    { tail -n 31 "$STATE_DIR/events" 2>/dev/null; cat "$STATE_DIR/last_event"; } > "$STATE_DIR/events.tmp" && mv -f "$STATE_DIR/events.tmp" "$STATE_DIR/events"
+}
+
+# Sets FO_TYPE and FO_SERVER. The versions before 1.2.0 kept the backup server in
+# the podkop configuration and patched the podkop script to read it
+fo_read() {
+    FO_TYPE=$(uci -q get dns-checker.failover.type)
+    FO_SERVER=$(uci -q get dns-checker.failover.server)
+}
+
+fo_load() {
+    fo_read
+    local old
+    old=$(uci -q get podkop.settings.backup_dns_server)
+    if [ -z "$FO_SERVER" ] && [ -n "$old" ] && [ "$old" != "none" ]; then
+        fo_save "$(uci -q get podkop.settings.backup_dns_type || echo udp)" "$old"
+    fi
+    if [ -n "$old" ] || [ -n "$(uci -q get podkop.settings.backup_dns_type)" ]; then
+        uci -q del podkop.settings.backup_dns_type
+        uci -q del podkop.settings.backup_dns_server
+        uci commit podkop
+    fi
+    [ -n "$FO_TYPE" ] || FO_TYPE="udp"
+}
+
+fo_save() {
+    [ -f "$CONFIG_FILE" ] || touch "$CONFIG_FILE"
+    if [ -n "$2" ] && [ "$2" != "none" ]; then
+        uci set dns-checker.failover=failover
+        uci set dns-checker.failover.type="$1"
+        uci set dns-checker.failover.server="$2"
+        FO_TYPE="$1"
+        FO_SERVER="$2"
+    else
+        uci -q del dns-checker.failover.type
+        uci -q del dns-checker.failover.server
+        FO_SERVER=""
+    fi
+    uci commit dns-checker
+}
+
+# Splits a server address into D_HOST, D_PORT and D_PATH
+fo_parse() {
+    local addr="$2"
+    addr="${addr#https://}"
+    addr="${addr#tls://}"
+    D_HOST="${addr%%/*}"
+    D_PATH=""
+    case "$1" in
+        doh)
+            D_PORT=443
+            D_PATH="/dns-query"
+            case "$addr" in
+                */*) D_PATH="/${addr#*/}" ;;
+            esac
+            ;;
+        dot) D_PORT=853 ;;
+        *) D_PORT=53 ;;
+    esac
+    case "$D_HOST" in
+        *:*)
+            D_PORT="${D_HOST##*:}"
+            D_HOST="${D_HOST%%:*}"
+            ;;
+    esac
+}
+
+# One real query straight to the server, the way sing-box reaches it. A host name
+# is resolved by the bootstrap server: the resolver of the router itself answers
+# through the very server that is being checked
+# Fixed www.google.com or www.github.com IN A probe. Require a matching question and a complete
+# IN A record, not just HTTP success. Inspect only the bounded DNS wire body.
+fo_wire_ok() {
+    local question=0377777706676f6f676c6503636f6d0000010001
+    [ "$FO_ALT" = 1 ] && question=037777770667697468756203636f6d0000010001
+    hexdump -v -e '1/1 "%02x"' "$1" | awk -v question="$question" '
+    function val(i,n,  j,r) {
+        for(j=0;j<n;j++) r=r*16+index("0123456789abcdef",substr($0,i+j,1))-1
+        return r+0
+    }
+    {
+        if (length($0)<64 || substr($0,1,4)!="0000" || val(5,2)<128 ||
+            val(5,2)%128>=8 || int(val(5,2)/2)%2 || val(8,1) ||
+            substr($0,9,4)!="0001" || substr($0,25,40)!=question) exit 1
+        i=65; n=val(13,4)
+        for(k=0;k<n;k++){
+            while(i+1<=length($0)){
+                b=val(i,2); i+=2
+                if(!b) break
+                if(b>=192){i+=2;break}
+                if(b>63) exit 1
+                i+=2*b
+            }
+            if(i+19>length($0)) exit 1
+            size=val(i+16,4)
+            if(i+19+2*size>length($0)) exit 1
+            if(substr($0,i,8)=="00010001" && size==4) good=1
+            i+=20+2*size
+        }
+        if(i-1<=length($0) && good) valid=1
+    }
+    END {exit !valid}'
+}
+
+fo_doh() {
+    local file meta rc=1 query=AAABAAABAAAAAAAAA3d3dwZnb29nbGUDY29tAAABAAE
+    [ "$FO_ALT" = 1 ] && query=AAABAAABAAAAAAAAA3d3dwZnaXRodWIDY29tAAABAAE
+    file=$(mktemp /tmp/dc-probe.XXXXXX) || return 1
+    meta=$(curl -s -o "$file" -w '%{http_code} %{time_total}' --max-filesize 65535 --max-time 4 \
+        --resolve "$D_HOST:$D_PORT:$1" -H 'accept: application/dns-message' \
+        "https://$D_HOST:$D_PORT$D_PATH?dns=$query") &&
+        [ "${meta%% *}" = 200 ] && fo_wire_ok "$file" && rc=0
+    rm -f "$file"
+    [ "$rc" = 0 ] || return 1
+    FO_MS=$(echo "${meta#* }" | awk '{print int($1*1000)}')
+}
+
+# A slow but valid primary stays online unless a faster DoH is confirmed.
+fo_primary() {
+    local i slow=0
+    FO_SLOW=0
+    for i in 1 2 3; do
+        if fo_probe "$1" "$2"; then
+            [ "$FO_MS" -ge 1500 ] || return 0
+            slow=1
+        fi
+        [ "$i" = 3 ] || sleep 4
+    done
+    [ "$slow" = 1 ] || return 1
+    [ "$FO_TYPE" = doh ] && [ "$FO_SERVER" != "$2" ] || return 0
+    if ! fo_allowed "$FO_SERVER" || ! fo_probe "$FO_TYPE" "$FO_SERVER" || [ "$FO_MS" -ge 750 ]; then
+        fo_candidates pick "$(date +%s)" || return 0
+        FO_SLOW=1
+        return 1
+    fi
+    FO_SLOW=1
+    PK_TYPE="$FO_TYPE"; PK_SERVER="$FO_SERVER"; PK_TIER=backup
+    return 1
+}
+
+
+fo_probe() {
+    FO_MS=0
+    fo_parse "$1" "$2"
+    local ip="$D_HOST" boot
+    if ! is_ip "$ip"; then
+        boot=${3:-$(uci -q get podkop.settings.bootstrap_dns_server || echo "195.208.5.1")}
+        ip=$(dig "@$boot" "$D_HOST" A +short +timeout=2 +tries=1 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1)
+        [ -n "$ip" ] || return 1
+    fi
+    case "$1" in
+        doh)
+            fo_doh "$ip"
+            ;;
+        dot)
+            dig "@$ip" -p "$D_PORT" "$TEST_DOMAIN" A +tls +tls-ca "+tls-hostname=$D_HOST" +short +timeout=3 +tries=1 2>/dev/null |
+                grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'
+            ;;
+        *)
+            dig "@$ip" -p "$D_PORT" "$TEST_DOMAIN" +timeout=2 +tries=1 2>/dev/null | grep -q 'status: NOERROR'
+            ;;
+    esac
+}
+
+# A single lost packet must not switch the server
+fo_probe_retry() {
+    local i
+    for i in 1 2 3; do
+        fo_probe "$1" "$2" && return 0
+        [ "$i" -lt 3 ] && sleep 4
+    done
+    return 1
+}
+
+# The server as an entry of the sing-box configuration, under the tag podkop uses
+fo_entry() {
+    fo_parse "$1" "$2"
+    local t="udp" named=""
+    case "$1" in
+        doh) t="https" ;;
+        dot) t="tls" ;;
+    esac
+    is_ip "$D_HOST" || named="1"
+    jq -c -n --arg t "$t" --arg h "$D_HOST" --arg p "$D_PORT" --arg path "$D_PATH" --arg named "$named" \
+        '{type: $t, tag: "dns-server", server: $h, server_port: ($p | tonumber)}
+         + (if $t == "https" then {path: $path} else {} end)
+         + (if $named == "1" then {domain_resolver: "bootstrap-dns-server"} else {} end)'
+}
+
+fo_current() {
+    jq -c -S '.dns.servers[]? | select(.tag == "dns-server")' "$SB_CONFIG" 2>/dev/null
+}
+
+# Replaces the main DNS server of the running sing-box. The configuration is
+# checked by sing-box before it takes the place of the working one
+fo_set_server() {
+    local tmp="$SB_CONFIG.dns-checker"
+    (umask 077; jq --argjson e "$1" '.dns.servers |= map(if .tag == "dns-server" then $e else . end)' "$SB_CONFIG" > "$tmp" 2>/dev/null)
+    if [ ! -s "$tmp" ] || ! sing-box check -c "$tmp" >/dev/null 2>&1; then
+        rm -f "$tmp"
+        return 1
+    fi
+    chmod 600 "$tmp" || return 1
+    if fo_busy || [ "$(fo_current)" != "$expected_entry" ]; then rm -f "$tmp"; return 1; fi
+    mv -f "$tmp" "$SB_CONFIG" || return 1
+    /etc/init.d/sing-box restart >/dev/null 2>&1
+}
+
+fo_clear() {
+    rm -f "$STATE_DIR/active" "$STATE_DIR/primary_entry" "$STATE_DIR/backup_entry" "$STATE_DIR/ok_count" "$STATE_DIR/hold" \
+        "$STATE_DIR/active_type" "$STATE_DIR/active_server" "$STATE_DIR/tier" "$STATE_DIR/both_down" "$STATE_DIR/backup_ok"
+}
+
+# Remembers one more failure of the primary server and says how many there were in a day
+fo_count_fail() {
+    local now t n=0 keep=""
+    now=$(date +%s)
+    for t in $(cat "$STATE_DIR/fails" 2>/dev/null) "$now"; do
+        if [ "$((now - t))" -lt 86400 ]; then
+            keep="$keep $t"
+            n=$((n + 1))
+        fi
+    done
+    echo "$keep" > "$STATE_DIR/fails"
+    echo "$n"
+}
+
+FO_HISTORY="$BACKUP_DIR/fail_history"
+FO_DEMOTE_24H=3
+FO_DEMOTE_72H=5
+
+fo_record_fail() {
+    local now cut url="$1"
+    [ -n "$url" ] || return 0
+    now=$(date +%s)
+    cut=$((now - 604800))
+    mkdir -p "$BACKUP_DIR"
+    { tail -n 63 "$FO_HISTORY" 2>/dev/null | awk -F"|" -v c="$cut" '$1 >= c'; echo "$now|$url"; } > "$FO_HISTORY.tmp" && mv -f "$FO_HISTORY.tmp" "$FO_HISTORY"
+}
+
+fo_is_demoted() {
+    local now c24 c72 url="$1"
+    [ -s "$FO_HISTORY" ] && [ -n "$url" ] || return 1
+    now=$(date +%s)
+    c24=$((now - 86400))
+    c72=$((now - 259200))
+    awk -F"|" -v u="$url" -v c24="$c24" -v c72="$c72" -v d24="$FO_DEMOTE_24H" -v d72="$FO_DEMOTE_72H" '
+        $2 == u && $1 >= c72 { n72++; if ($1 >= c24) n24++ }
+        END { exit !((n24 >= d24) || (n72 >= d72)) }
+    ' "$FO_HISTORY"
+}
+
+# How many times the server failed during the last $2 seconds. Used by autopick:
+# a server that failed recently must not become the primary one just because of speed.
+fo_fails_recent() {
+    local url="$1" window="${2:-259200}" now cut
+    [ -s "$FO_HISTORY" ] || { echo 0; return; }
+    now=$(date +%s)
+    cut=$((now - window))
+    awk -F"|" -v u="$url" -v c="$cut" '$2 == u && $1 >= c { n++ } END { print n + 0 }' "$FO_HISTORY"
+}
+
+# The last line of defence: plain UDP servers inside Russia. The bootstrap server
+# goes first. They may lie about blocked names, but podkop answers those itself
+fo_reserve_list() {
+    local s seen=" "
+    for s in $(uci -q get podkop.settings.bootstrap_dns_server) $FO_RESERVE; do
+        is_ip "$s" || continue
+        case "$seen" in
+            *" $s "*) ;;
+            *) seen="$seen$s "; echo "$s" ;;
+        esac
+    done
+}
+
+# Finds a server to work instead of the primary one: the backup server first,
+# then the reserve list. Sets PK_TYPE, PK_SERVER and PK_TIER
+# Only fixed provider IDs become filenames. No URL, domain history or per-probe logging.
+# Probe the actual DNS listener. FakeIP answers don't establish upstream health.
+fo_listener() {
+    local addr port host answer fake=0
+    read -r addr port <<EOF
+$(jq -r '.inbounds[]? | select(.tag=="dns-in") | [.listen,.listen_port] | @tsv' "$SB_CONFIG" 2>/dev/null)
+EOF
+    case "$addr" in 127.*) ;; *) addr=127.0.0.1; port=53;; esac
+    for host in www.google.com www.apple.com; do
+        answer=$(dig "@$addr" -p "$port" "$host" A +short +timeout=2 +tries=1 2>/dev/null |
+            awk -F. 'NF==4 && /^[0-9.]+$/ && $1!=0 && $1!=127 {if ($1==198 && ($2==18 || $2==19)) fake=1; else ok=1} END{print ok?"ok":fake?"fake":"bad"}')
+        case "$answer" in ok) return 0;; fake) fake=$((fake+1));; esac
+    done
+    # Both names on the proxy list: upstream is checked separately by fo_probe.
+    [ "$fake" = 2 ]
+}
+
+# Optional for routers which route these names through Podkop.
+fo_web() {
+    local host code strict
+    strict=$(uci -q get dns-checker.failover.require_fakeip)
+    [ "$(uci -q get dns-checker.failover.web_check)" = 1 ] || return 0
+    for host in www.youtube.com github.com; do
+        code=$(curl -q -4 -sI --noproxy '*' -m 5 -o /dev/null -w '%{http_code}:%{remote_ip}' "https://$host/") || continue
+        case "$code" in [23]??:198.1[89].*) return 0;; [23]??:*) [ "$strict" = 1 ] || return 0;; esac
+    done
+    return 1
+}
+
+fo_matches() {
+    fo_current | jq -se --argjson goal "$1" '
+        def endpoint: [.type,.server,(.server_port // (if .type=="https" then 443 elif .type=="tls" then 853 else 53 end)),(if .type=="https" then (.path // "/dns-query") else "" end)];
+        length==1 and (.[0]|endpoint)==($goal|endpoint)' >/dev/null
+}
+
+fo_wait_primary() {
+    local i=0 goal D_HOST D_PORT D_PATH
+    goal=$(fo_entry "$1" "$2") || return 1
+    while [ "$i" -lt 15 ]; do
+        sleep 3
+        i=$((i+1))
+        pidof sing-box >/dev/null && ! fo_busy && fo_matches "$goal" || continue
+        fo_ready && ! fo_busy && fo_matches "$goal"
+        return $?
+    done
+    return 1
+}
+
+fo_rollback_check() {
+    if ! fo_wait_primary "$1" "$2"; then
+        touch "$STATE_DIR/repair"
+        fo_log "После отката Podkop связь не подтверждена, нужна повторная проверка"
+        return 1
+    fi
+}
+
+fo_local_dns() {
+    local host
+    for host in www.apple.com example.org; do
+        dig @127.0.0.1 "$host" A +short +timeout=2 +tries=1 2>/dev/null |
+            awk -F. 'NF==4 && /^[0-9.]+$/ && $1!=0 && $1!=127 && !($1==198 && ($2==18 || $2==19)) {ok=1} END{exit !ok}' && return 0
+    done
+    return 1
+}
+
+fo_ready() {
+    local i
+    for i in 1 2 3; do
+        sleep 3
+        pidof sing-box >/dev/null && fo_listener && fo_local_dns && fo_web && return 0
+    done
+    return 1
+}
+
+# Only hashes of failed targets, bounded even when settings change.
+fo_allowed() {
+    local key
+    [ -s "$STATE_DIR/rejected" ] || return 0
+    key=$(printf '%s' "$1" | sha256sum)
+    awk -v k="${key%% *}" -v t="$(date +%s)" '$1>t && $2==k {bad=1} END{exit bad+0}' "$STATE_DIR/rejected"
+}
+
+fo_reject() {
+    local key
+    key=$(printf '%s' "$1" | sha256sum)
+    { tail -n 7 "$STATE_DIR/rejected" 2>/dev/null; echo "$(($(date +%s)+900)) ${key%% *}"; } > "$STATE_DIR/rejected.new"
+    mv "$STATE_DIR/rejected.new" "$STATE_DIR/rejected"
+}
+
+fo_budget() {
+    local now
+    now=$(date +%s)
+    [ ! -s "$STATE_DIR/attempts" ] || awk -v t="$now" '$1>t-900 {n++} END{exit(n>=3)}' "$STATE_DIR/attempts"
+}
+
+fo_apply() {
+    local target old
+    target=$(echo "$1" | jq -cS .) || return 1
+    old=$(fo_current)
+    [ -n "$old" ] && [ "$old" = "$cur" ] && [ "$old" != "$target" ] || return 1
+    fo_allowed "$2" && fo_budget && measurement_room || return 1
+    { tail -n 2 "$STATE_DIR/attempts" 2>/dev/null; date +%s; } > "$STATE_DIR/attempts.new"
+    mv "$STATE_DIR/attempts.new" "$STATE_DIR/attempts"
+    local expected_entry="$old"
+    if fo_set_server "$target" && fo_ready && [ "$(fo_current)" = "$target" ]; then
+        if [ "$broken" = 1 ]; then fo_reject "${a_server:-$p_server}"; fi
+        FO_PATH_BAD=0
+        return 0
+    fi
+    fo_reject "$2"
+    if [ "$(fo_current)" = "$target" ]; then
+        expected_entry="$target"
+        if fo_set_server "$old" && fo_ready && [ "$(fo_current)" = "$old" ]; then
+            fo_log "После смены DNS проверка не прошла, прежний сервер восстановлен"
+        else
+            touch "$STATE_DIR/repair"
+            fo_log "После смены DNS и отката связь не подтверждена"
+        fi
+    fi
+    return 1
+}
+
+fo_path_check() {
+    local now
+    now=$(date +%s)
+    measurement_room || return 0
+    if fo_listener && fo_local_dns && { [ "$now" -lt "${FO_WEB_NEXT:-0}" ] || fo_web; }; then
+        if [ "$now" -ge "${FO_WEB_NEXT:-0}" ]; then FO_WEB_NEXT=$((now+90)); fi
+        FO_PATH_BAD=0
+        return 0
+    fi
+    FO_PATH_BAD=$((FO_PATH_BAD+1))
+    [ "$FO_PATH_BAD" -lt 2 ]
+}
+
+fo_dot_rescue() {
+    [ "$(uci -q get dns-checker.autopick.enabled)" = 1 ] || return 1
+    [ "$p_type" = doh ] || [ "$p_type" = dot ] || return 1
+    local host=free.pereval.top
+    [ "$host" != "$a_server" ] && [ "$host" != "$p_server" ] && [ "$host" != "$FO_SERVER" ] &&
+        fo_allowed "$host" && fo_probe dot "$host" || return 1
+    PK_TYPE=dot; PK_SERVER="$host"; PK_TIER=alternative
+}
+
+
+fo_candidates() {
+    local mode="$1" now="$2" id name url boot family misses until_at file tries=0
+    case "$p_type" in doh|dot|udp) ;; *) return 1;; esac
+    [ "$(uci -q get dns-checker.autopick.enabled)" = 1 ] || return 1
+    while IFS='|' read -r id name url boot family; do
+        case "|$AP_EXCLUDE|" in *"|$id|"*) continue;; esac
+        [ "$url" != "$FO_SERVER" ] && [ "$url" != "$p_server" ] && [ "$url" != "$a_server" ] || continue
+        fo_allowed "$url" || continue
+        file="$STATE_DIR/health-$id"
+        misses=0; until_at=0
+        if [ -s "$file" ]; then read -r misses until_at < "$file"; fi
+        [ "$now" -ge "$until_at" ] || continue
+        tries=$((tries+1))
+        if fo_probe doh "$url" && [ "$FO_MS" -lt 750 ]; then
+            echo "0 0" > "$file"
+            if [ "$mode" = pick ]; then
+                PK_TYPE=doh; PK_SERVER="$url"; PK_TIER=alternative
+                return 0
+            fi
+        elif [ "$misses" = 1 ]; then
+            echo "0 $((now+1800))" > "$file"
+        else
+            echo "1 0" > "$file"
+        fi
+        [ "$tries" -lt 2 ] || break
+    done <<EOF
+$AP_PROVIDERS
+EOF
+    return 1
+}
+
+fo_health() {
+    local now="$1" primary="$2" backup=0 FO_ALT=0
+    [ "$now" -ge "$FO_NEXT" ] || return 0
+    ap_running && return 0
+    bench_running && return 0
+    measurement_room || return 0
+    FO_NEXT=$((now+300))
+    FO_ALT=$((now/300%2))
+    if fo_probe "$FO_TYPE" "$FO_SERVER" && [ "$FO_MS" -lt 1500 ]; then backup=1; fi
+    { tail -n 287 "$STATE_DIR/samples" 2>/dev/null; echo "$now $primary $backup"; } > "$STATE_DIR/samples.tmp" &&
+        mv -f "$STATE_DIR/samples.tmp" "$STATE_DIR/samples"
+    if [ "$now" -ge "$FO_SCAN" ]; then
+        FO_SCAN=$((now+1800))
+        fo_candidates scan "$now" || :
+    fi
+}
+
+fo_summary() {
+    [ -s "$STATE_DIR/samples" ] || { echo null; return; }
+    awk -v now="$(date +%s)" '
+        NF==3 && $1>now-86400 && $1<=now && $2~/^[01]$/ && $3~/^[01]$/ {
+            n++; p+=$2; b+=$3; last=$1; good=$3
+        }
+        END {if(n) printf "{\"time\":%d,\"samples\":%d,\"primary\":%d,\"backup\":%d,\"ready\":%d}",last,n,p,b,good; else print "null"}
+    ' "$STATE_DIR/samples"
+}
+
+fo_pick() {
+    local s
+    if [ "$FO_SERVER" != "$a_server" ] && fo_allowed "$FO_SERVER" &&
+        { [ "$p_type" = udp ] || [ "$FO_TYPE" = doh ] || [ "$FO_TYPE" = dot ]; } &&
+        fo_probe_retry "$FO_TYPE" "$FO_SERVER"; then
+        if [ "$FO_MS" -ge 1500 ] && fo_candidates pick "$(date +%s)"; then return 0; fi
+        PK_TYPE="$FO_TYPE"
+        PK_SERVER="$FO_SERVER"
+        PK_TIER="backup"
+        return 0
+    fi
+    fo_candidates pick "$(date +%s)" && return 0
+    if [ "$p_type" != udp ]; then fo_dot_rescue; return $?; fi
+    for s in $(fo_reserve_list); do
+        if fo_probe udp "$s" || fo_probe udp "$s"; then
+            PK_TYPE="udp"
+            PK_SERVER="$s"
+            PK_TIER="reserve"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Puts the picked server to work. The entry of the primary server is kept from
+# the first switch
+fo_switch() {
+    local entry
+    entry=$(fo_entry "$PK_TYPE" "$PK_SERVER")
+    fo_apply "$entry" "$PK_SERVER" || return 1
+    echo "$entry" > "$STATE_DIR/backup_entry"
+    [ -f "$STATE_DIR/active" ] || date +%s > "$STATE_DIR/active"
+    echo "$PK_TYPE" > "$STATE_DIR/active_type"
+    echo "$PK_SERVER" > "$STATE_DIR/active_server"
+    echo "$PK_TIER" > "$STATE_DIR/tier"
+    echo 0 > "$STATE_DIR/ok_count"
+    rm -f "$STATE_DIR/backup_ok"
+}
+
+fo_return() {
+    if fo_apply "$(cat "$STATE_DIR/primary_entry")" "$p_server"; then
+        fo_clear
+        fo_log "$1"
+    fi
+}
+
+# Count distinct outages even when the backup is held until night.
+fo_incident() {
+    FO_ARMED=0
+    FO_BAD=0
+    fo_record_fail "$1"
+    if [ "$(fo_fails_recent "$1" 3600)" -ge 3 ]; then FO_PENDING="$1"; fi
+}
+
+fo_held_bad() {
+    [ "$FO_ARMED" = 1 ] || return 0
+    FO_BAD=$((FO_BAD+1))
+    if [ "$FO_BAD" -ge 3 ]; then fo_incident "$1"; fi
+}
+
+ap_incident_due() {
+    local last now
+    [ "$(uci -q get dns-checker.autopick.enabled)" = 1 ] || return 1
+    now=$(date +%s)
+    last=$(cat "$BACKUP_DIR/incident.last" 2>/dev/null || echo 0)
+    [ $((now-last)) -ge 3600 ] && [ "$(fo_fails_recent "$1" 3600)" -ge 3 ]
+}
+
+fo_dispatch() {
+    [ -n "$FO_PENDING" ] || return 0
+    [ -n "$p_server" ] && [ ! -f "$STATE_DIR/both_down" ] || return 0
+    if [ "$FO_PENDING" != "$p_server" ] || ! ap_incident_due "$p_server"; then
+        FO_PENDING=""
+        return 0
+    fi
+    if bench_running || ap_running || ! measurement_room; then return 0; fi
+    "$0" autopick incident </dev/null >/dev/null 2>&1 &
+    FO_PENDING=""
+}
+
+# A stopped service disappears from procd. The Podkop launcher itself is
+# one-shot, so its running=false is normal even with a healthy sing-box.
+fo_expected() {
+    [ -n "$FO_SERVER" ] && [ "$(uci -q get dns-checker.autopick.enabled)" = 1 ] &&
+        [ "$(uci -q get dns-checker.failover.watchdog)" = 1 ] &&
+        /etc/init.d/podkop enabled && [ -z "$(uci changes podkop)" ] &&
+        ubus call service list '{"name":"podkop"}' 2>/dev/null |
+        jq -e 'any(.podkop.instances[]?; .command[0]=="/usr/bin/podkop" and .command[1]=="start" and .running==false)' >/dev/null
+}
+
+fo_recover() {
+    local now next phase alt boot p_type p_server a_server=""
+    FO_MISSING=$((${FO_MISSING:-0}+1))
+    [ "$FO_MISSING" -ge 2 ] || return 0
+    read -r now _ < /proc/uptime
+    now=${now%.*}
+    [ "$now" -ge 120 ] || return 0
+    next=0; phase=0; alt=0
+    if [ -s "$STATE_DIR/watchdog" ]; then read -r next phase alt < "$STATE_DIR/watchdog"; fi
+    [ "$now" -ge "$next" ] && measurement_room && fo_expected || return 0
+    pidof sing-box >/dev/null && [ -n "$(fo_current)" ] && return 0
+    if [ "$phase" = 0 ]; then
+        echo "$((now+90)) 1 $alt" > "$STATE_DIR/watchdog"
+        fo_log "Нет sing-box или записи DNS, повторный запуск Podkop"
+        /etc/init.d/podkop restart >/dev/null 2>&1
+        return 0
+    fi
+    echo "$((now+900)) 0 $alt" > "$STATE_DIR/watchdog"
+    [ "$now" -ge "$alt" ] || return 0
+    p_type=$(uci -q get podkop.settings.dns_type)
+    p_server=$(pk_url "$p_type" "$(uci -q get podkop.settings.dns_server)")
+    [ -n "$p_server" ] || return 0
+    # Prefer a different DoH so the configured backup remains independent.
+    fo_candidates pick "$(date +%s)" || {
+        [ "$FO_TYPE" = doh ] && [ "$FO_SERVER" != "$p_server" ] || return 0
+        PK_SERVER="$FO_SERVER"
+    }
+    boot=$(printf '%s\n' "$AP_PROVIDERS" | awk -F'|' -v u="$PK_SERVER" '$3==u {print $4; exit}')
+    [ -n "$boot" ] && fo_expected && ! pidof sing-box >/dev/null || return 0
+    echo "$((now+900)) 0 $((now+3600))" > "$STATE_DIR/watchdog"
+    if ap_set_primary "$PK_SERVER" "$boot"; then
+        date +%s > "$BACKUP_DIR/autopick.last"
+        rm -f "$AP_PENDING"
+        fo_log "Podkop восстановлен с другим DoH"
+    else
+        fo_log "Запуск с другим DoH не подтверждён"
+    fi
+}
+
+# Serialize writers, leaving the long measurement phase outside the lock.
+fo_locked() {
+    local rc=0 tries=0
+    mkdir -p "$STATE_DIR" || return 1
+    {
+        while ! flock -n 9; do
+            [ "$1" = ap_finish ] && [ "$tries" -lt 5 ] || return 75
+            tries=$((tries+1))
+            sleep 1
+        done
+        "$@" || rc=$?
+        flock -u 9
+    } 9>"$STATE_DIR/change.lock"
+    return "$rc"
+}
+
+fo_manual() {
+    fo_locked "$@" || echo '{"status":"error","message":"DNS занят или операция не завершилась. Повторите после проверки."}'
+}
+
+fo_busy() {
+    pgrep -f '/usr/bin/podkop (start|stop|restart|reload)' >/dev/null 2>&1
+}
+
+ap_snapshot() {
+    {
+        pidof sing-box
+        uci -q show podkop.settings | grep -E '\.(dns_type|dns_server|bootstrap_dns_server)='
+        uci -q show dns-checker.failover
+        uci -q get dns-checker.autopick.enabled
+        fo_current
+        cat "$STATE_DIR/active" 2>/dev/null
+    } | sha256sum
+}
+
+ap_valid() {
+    ! fo_busy && pidof sing-box >/dev/null &&
+        [ -z "$(uci changes podkop)$(uci changes dns-checker)" ] &&
+        [ "$snapshot" = "$(ap_snapshot)" ] && measurement_room
+}
+
+ap_promote() {
+    [ "$(cat "$STATE_DIR/active_type")" = doh ] &&
+        [ "$(cat "$STATE_DIR/active_server")" = "$1" ] &&
+        [ "$(fo_current)" = "$(jq -c -S . "$STATE_DIR/backup_entry")" ] &&
+        fo_allowed "$1" && fo_ready && ap_valid
+}
+
+action_failover_check() {
+    p_server=""
+    fo_load
+    mkdir -p "$STATE_DIR"
+    date +%s > "$STATE_DIR/last_check"
+
+    if fo_busy; then
+        FO_MISSING=0
+        return 0
+    fi
+    if ! pidof sing-box >/dev/null 2>&1 || [ -z "$(fo_current)" ]; then
+        fo_recover
+        return 0
+    fi
+    FO_MISSING=0
+    local cur next phase alt now
+    if [ -s "$STATE_DIR/watchdog" ]; then
+        read -r next phase alt < "$STATE_DIR/watchdog"
+        if [ "$phase" = 1 ]; then
+            read -r now _ < /proc/uptime
+            if [ "${now%.*}" -ge "$next" ]; then
+                echo "$((next+810)) 0 $alt" > "$STATE_DIR/watchdog"
+            fi
+        fi
+    fi
+    cur=$(fo_current)
+    [ -n "$cur" ] || return 0
+
+    local active=0
+    if [ -f "$STATE_DIR/active" ]; then
+        if [ "$cur" = "$(jq -c -S . "$STATE_DIR/backup_entry" 2>/dev/null)" ]; then
+            active=1
+        else
+            # podkop was restarted and wrote its own configuration back
+            fo_clear
+        fi
+    fi
+
+    if [ -z "$FO_SERVER" ]; then
+        [ "$active" -eq 1 ] && fo_return "Резервный DNS отключён, возвращён основной"
+        return 0
+    fi
+
+    p_type=$(uci -q get podkop.settings.dns_type || echo "udp")
+    p_server=$(uci -q get podkop.settings.dns_server)
+    p_server=$(pk_url "$p_type" "$p_server")
+    [ -n "$p_server" ] || return 0
+
+    local a_server="" a_type tier broken=0
+    if [ "$active" = 1 ]; then a_server=$(cat "$STATE_DIR/active_server" 2>/dev/null || echo "$FO_SERVER"); fi
+    if [ -f "$STATE_DIR/repair" ]; then
+        FO_PATH_BAD=2; FO_WEB_NEXT=0
+        rm -f "$STATE_DIR/repair"
+    fi
+    if ! fo_path_check; then
+        broken=1
+        FO_SLOW=0
+        if [ "$active" = 1 ]; then
+            fo_budget || return 0
+            if fo_allowed "$p_server" && fo_probe "$p_type" "$p_server" && [ "$FO_MS" -lt 1500 ]; then
+                fo_return "Проверка Podkop на резерве не прошла, возвращён основной DNS"
+            elif fo_pick && fo_switch; then
+                fo_log "После сбоя Podkop включён другой проверенный DNS"
+            fi
+            return 0
+        fi
+    fi
+    if [ "$active" -eq 0 ]; then
+        if [ "$broken" = 0 ] && fo_primary "$p_type" "$p_server"; then
+            echo ok > "$STATE_DIR/primary_state"
+            rm -f "$STATE_DIR/both_down"
+            return 0
+        fi
+        echo fail > "$STATE_DIR/primary_state"
+        fo_budget && measurement_room || return 0
+        if [ "$FO_SLOW" != 1 ] && ! fo_pick; then
+            # no answer from any server: the internet is down, switching gives nothing
+            if [ ! -f "$STATE_DIR/both_down" ]; then
+                touch "$STATE_DIR/both_down"
+                fo_log "Основной, резервный и запасные DNS не отвечают, похоже, нет интернета"
+            fi
+            return 0
+        fi
+        rm -f "$STATE_DIR/both_down"
+        echo "$cur" > "$STATE_DIR/primary_entry"
+        if fo_switch; then
+            fo_incident "$p_server"
+            if [ "$FO_SLOW" = 1 ]; then
+                if [ "$(fo_count_fail)" -ge "$FO_HOLD_FAILS" ]; then touch "$STATE_DIR/hold"; fi
+                fo_log "Основной DoH медленный, включён проверенный резервный DoH"
+            elif [ "$PK_TIER" = "reserve" ]; then
+                fo_count_fail >/dev/null
+                fo_log "Основной DNS $p_server и резервный $FO_SERVER не отвечают, включён запасной $PK_SERVER"
+            elif [ "$PK_TIER" = alternative ]; then
+                fo_count_fail >/dev/null
+                fo_log "Включён дополнительный DNS ($PK_TYPE)"
+            elif [ "$(fo_count_fail)" -ge "$FO_HOLD_FAILS" ]; then
+                touch "$STATE_DIR/hold"
+                fo_log "Основной DNS $p_server не отвечает снова, резервный $FO_SERVER включён до ночи"
+            else
+                fo_log "Основной DNS $p_server не отвечает, включён резервный $FO_SERVER"
+            fi
+        else
+            fo_clear
+            : # fo_apply reports the outcome once
+        fi
+        return 0
+    fi
+
+    # another server is at work: the primary must answer several checks in a row
+    a_type=$(cat "$STATE_DIR/active_type" 2>/dev/null || echo "$FO_TYPE")
+    a_server=$(cat "$STATE_DIR/active_server" 2>/dev/null || echo "$FO_SERVER")
+    tier=$(cat "$STATE_DIR/tier" 2>/dev/null || echo "backup")
+    if [ "$FO_TRACK" != "$p_server" ]; then FO_TRACK="$p_server"; FO_ARMED=0; FO_BAD=0; fi
+    if fo_allowed "$p_server" && fo_probe "$p_type" "$p_server"; then
+        if [ "$FO_MS" -ge 1500 ]; then
+            echo fail > "$STATE_DIR/primary_state"
+            echo 0 > "$STATE_DIR/ok_count"
+            if ! fo_probe_retry "$a_type" "$a_server"; then
+                fo_return "Резервный DNS недоступен, возвращён медленный основной DoH"
+            else
+                fo_held_bad "$p_server"
+            fi
+            return 0
+        fi
+        local n
+        n=$(($(cat "$STATE_DIR/ok_count" 2>/dev/null || echo 0) + 1))
+        FO_BAD=0
+        if [ "$n" -ge 3 ]; then FO_ARMED=1; fi
+        echo "$n" > "$STATE_DIR/ok_count"
+        echo ok > "$STATE_DIR/primary_state"
+        if [ "$n" -ge "$FO_RETURN_CHECKS" ]; then
+            if [ ! -f "$STATE_DIR/hold" ] || [ "$tier" = "reserve" ]; then
+                fo_return "Основной DNS $p_server снова отвечает, возвращён"
+            elif [ "$(date +%H)" -eq "$FO_HOLD_HOUR" ]; then
+                fo_return "Основной DNS $p_server отвечает, возвращён ночью"
+            elif ! fo_probe_retry "$a_type" "$a_server"; then
+                # waiting for the night makes no sense when the backup server is the one that is silent
+                fo_return "Резервный DNS $a_server перестал отвечать, возвращён основной $p_server"
+            fi
+        fi
+        return 0
+    fi
+    echo 0 > "$STATE_DIR/ok_count"
+    echo fail > "$STATE_DIR/primary_state"
+
+    # the primary is still silent: the server at work must not fall silent unnoticed
+    if [ "$tier" = "reserve" ]; then
+        # the backup server must answer as long as the primary one does before it is trusted again
+        if fo_probe "$FO_TYPE" "$FO_SERVER"; then
+            local b
+            b=$(($(cat "$STATE_DIR/backup_ok" 2>/dev/null || echo 0) + 1))
+            echo "$b" > "$STATE_DIR/backup_ok"
+            if [ "$b" -ge "$FO_RETURN_CHECKS" ]; then
+                PK_TYPE="$FO_TYPE"
+                PK_SERVER="$FO_SERVER"
+                PK_TIER="backup"
+                fo_switch && fo_log "Резервный DNS $FO_SERVER снова отвечает, включён вместо запасного $a_server"
+                return 0
+            fi
+        else
+            echo 0 > "$STATE_DIR/backup_ok"
+        fi
+    fi
+    if fo_probe_retry "$a_type" "$a_server"; then
+        fo_held_bad "$p_server"
+        if [ "$FO_MS" -ge 1500 ] && fo_candidates pick "$(date +%s)" && fo_switch; then
+            fo_log "Резервный DNS медленный, включён дополнительный DoH"
+        fi
+        rm -f "$STATE_DIR/both_down"
+        return 0
+    fi
+    fo_budget && measurement_room || return 0
+    if fo_pick && [ "$PK_SERVER" != "$a_server" ]; then
+        rm -f "$STATE_DIR/hold"
+        if fo_switch; then
+            fo_log "DNS $a_server перестал отвечать, основной $p_server тоже молчит, включён $PK_SERVER"
+        fi
+    elif [ ! -f "$STATE_DIR/both_down" ]; then
+        touch "$STATE_DIR/both_down"
+        fo_log "Ни один DNS не отвечает, похоже, нет интернета"
+    fi
+    return 0
+}
+
+action_failover_daemon() {
+    local FO_NEXT=0 FO_SCAN=0 p_type p_server primary now state
+    while :; do
+        if ! fo_locked action_failover_check; then sleep "$FO_INTERVAL"; continue; fi
+        fo_dispatch
+        read -r now < "$STATE_DIR/last_check"
+        if [ -n "$p_server" ] && [ "$now" -ge "$FO_NEXT" ]; then
+            primary=0
+            if read -r state < "$STATE_DIR/primary_state" && [ "$state" = ok ]; then primary=1; fi
+            fo_health "$now" "$primary"
+        fi
+        sleep "$FO_INTERVAL"
+    done
+}
+
+# Starts the service while a backup server is set and removes it otherwise
+fo_setup() {
+    fo_load
+    if [ -n "$FO_SERVER" ]; then
+        if ! grep -q "^$FO_INIT_MARK\$" "$FO_INIT" 2>/dev/null; then
+            cat << 'EOF' > "$FO_INIT"
+#!/bin/sh /etc/rc.common
+# dns-checker failover service 1
+
+START=99
+USE_PROCD=1
+
+start_service() {
+    procd_open_instance
+    procd_set_param command /usr/bin/dns-checker-engine failover_daemon
+    procd_set_param respawn 3600 5 0
+    procd_close_instance
+}
+EOF
+            chmod 755 "$FO_INIT"
+            "$FO_INIT" enable
+            "$FO_INIT" restart
+            return 0
+        fi
+        "$FO_INIT" enabled || "$FO_INIT" enable
+        if [ "$1" = "restart" ]; then
+            "$FO_INIT" restart
+        elif ! "$FO_INIT" running; then
+            "$FO_INIT" start
+        fi
+    elif [ -f "$FO_INIT" ]; then
+        "$FO_INIT" stop
+        "$FO_INIT" disable
+        rm -f "$FO_INIT"
+        action_failover_check
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# Autopick: once a day the DoH servers are measured and podkop is moved to a
+# server that is clearly better. Every change of the primary server restarts
+# podkop and breaks the open connections, so the bar is set high
+# ------------------------------------------------------------------------------
+AP_LOG="$BACKUP_DIR/autopick.log"
+AP_PENDING="$BACKUP_DIR/autopick.pending"
+AP_PID="$STATE_DIR/autopick.pid"
+AP_MARK="# dns-checker autopick"
+AP_TIME_DEFAULT="05:30"
+# Only DoH is picked: plain UDP may be replaced on the way, and sing-box 1.13 reuses
+# DoT connections the server has already closed ("read response: EOF").
+# id|name|address|bootstrap|family; servers of one family do not back up each other
+AP_PROVIDERS="comss|COMSS One|https://dns.comss.one/dns-query|195.208.5.1|comss_one
+comss2|COMSS Router|https://router.comss.one/dns-query|195.208.5.1|comss_router
+nextdns|NextDNS|https://dns.nextdns.io/dns-query|185.222.222.222|nextdns
+pereval|Pereval|https://free.pereval.top/dns-query|195.208.5.1|pereval
+adguard|AdGuard DNS|https://dns.adguard-dns.com/dns-query|45.90.28.80|adguard
+controld|Control D|https://freedns.controld.com/p0|45.90.28.80|controld
+cleanbrowsing|CleanBrowsing|https://doh.cleanbrowsing.org/doh/security-filter/|45.90.28.80|cleanbrowsing
+opendns|OpenDNS|https://doh.opendns.com/dns-query|45.90.28.80|opendns
+cloudflare|Cloudflare|https://cloudflare-dns.com/dns-query|45.90.28.80|cloudflare
+google|Google Public|https://dns.google/dns-query|45.90.28.80|google
+quad9|Quad9|https://dns.quad9.net/dns-query|45.90.28.80|quad9
+dnssb|DNS.SB|https://doh.dns.sb/dns-query|45.90.28.80|dnssb
+he|Hurricane Electric|https://ordns.he.net/dns-query|45.90.28.80|he
+xboxdns|XboxDNS|https://xbox-dns.ru/dns-query|195.208.5.1|xboxdns"
+# Never picked, ids separated by "|". Decided by the owner of the router: Yandex DNS is bad
+# for data-centre addresses, XboxDNS and foreign DoH (Cloudflare, Google, Quad9, DNS.SB, HE, OpenDNS, CleanBrowsing) are blocked by TSPPU in RU or filter traffic
+AP_EXCLUDE="comss2|yandex|xboxdns|cloudflare|google|quad9|dnssb|he|opendns|cleanbrowsing"
+# NextDNS becomes the primary server only when no other one is good
+AP_LOW="nextdns"
+# A server is good when it answers this share of the queries, in percent
+AP_MIN_OK=95
+# The primary server is changed only when its score is this many times worse than
+# the best one and at least this many milliseconds worse
+AP_RATIO=2
+AP_MIN_GAIN=15
+# The backup server: this one goes first, and a backup server is changed for speed
+# only when its score is above this many milliseconds
+AP_BACKUP_FIRST="nextdns"
+AP_BACKUP_MAX=80
+# Queries of the measurement: google.com, ya.ru, github.com, wikipedia.org, vk.com,
+# microsoft.com, apple.com, mail.ru (type A, DNS wire format in base64url)
+AP_QUERIES="AAABAAABAAAAAAAABmdvb2dsZQNjb20AAAEAAQ AAABAAABAAAAAAAAAnlhAnJ1AAABAAE AAABAAABAAAAAAAABmdpdGh1YgNjb20AAAEAAQ AAABAAABAAAAAAAACXdpa2lwZWRpYQNvcmcAAAEAAQ AAABAAABAAAAAAAAAnZrA2NvbQAAAQAB AAABAAABAAAAAAAACW1pY3Jvc29mdANjb20AAAEAAQ AAABAAABAAAAAAAABWFwcGxlA2NvbQAAAQAB AAABAAABAAAAAAAABG1haWwCcnUAAAEAAQ"
+AP_YOUTUBE="AAABAAABAAAAAAAAB3lvdXR1YmUDY29tAAABAAE"
+
+ap_running() {
+    local pid
+    pid=$(cat "$AP_PID" 2>/dev/null)
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+ap_log() {
+    if [ "$AP_TRIGGER" = incident ]; then set -- "$1" "Внепланово (3 сбоя за час). $2"; fi
+    logger -t dns-checker "Автоподбор: $2"
+    if [ -n "$AP_DRY" ]; then
+        echo "$1: $2"
+        return 0
+    fi
+    echo "$(date +%s)|$1|$(echo "$2" | tr -d '|"\\\r\n')" >> "$AP_LOG"
+    tail -n 30 "$AP_LOG" > "$AP_LOG.tmp" && mv -f "$AP_LOG.tmp" "$AP_LOG"
+}
+
+# Measures one DoH server the way sing-box uses it: four rounds of 16 queries,
+# each round on one kept connection. Writes "total answered median p90 honest" to $3.
+# The first query of a round also sets up the connection, so its time is not counted
+ap_measure() {
+    local url="$1" boot="$2" out="$3" ip q args r
+    fo_parse doh "$url"
+    ip="$D_HOST"
+    if ! is_ip "$ip"; then
+        ip=$(dig "@$boot" "$D_HOST" A +short +timeout=2 +tries=1 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1)
+    fi
+    if [ -z "$ip" ]; then
+        echo "0 0 -1 -1 no" > "$out"
+        return 0
+    fi
+    for r in 1 2 3 4; do
+        args=""
+        for q in $AP_QUERIES $AP_QUERIES; do
+            args="$args -o /dev/null https://$D_HOST:$D_PORT$D_PATH?dns=$q"
+        done
+        curl -s --max-time 2 --connect-timeout 4 --resolve "$D_HOST:$D_PORT:$ip" -H 'accept: application/dns-message' \
+            -w '%{http_code} %{num_connects} %{time_total}\n' $args 2>/dev/null
+        [ "$r" -lt 4 ] && sleep 2
+    done > "$out.raw"
+
+    # an honest server gives youtube.com a public address: the last record of the
+    # answer is of type A and does not point to a stub
+    curl -s --max-time 3 --resolve "$D_HOST:$D_PORT:$ip" -H 'accept: application/dns-message' \
+        -o "$out.yt" "https://$D_HOST:$D_PORT$D_PATH?dns=$AP_YOUTUBE" 2>/dev/null
+    local honest
+    honest=$(hexdump -ve '1/1 "%u "' "$out.yt" 2>/dev/null | awk '{
+        n = NF
+        if (n < 30 || $4 % 16 != 0 || $7 * 256 + $8 == 0) { print "no"; exit }
+        if ($(n-13) != 0 || $(n-12) != 1 || $(n-5) != 0 || $(n-4) != 4) { print "no"; exit }
+        a = $(n-3); b = $(n-2)
+        if (a == 0 || a == 127 || a == 10 || (a == 192 && b == 168) || (a == 198 && (b == 18 || b == 19))) { print "no"; exit }
+        print "yes" }')
+    [ -n "$honest" ] || honest="no"
+
+    local total ok
+    total=$(wc -l < "$out.raw")
+    ok=$(grep -c '^200 ' "$out.raw")
+    awk '$1 == 200 && $2 == 0 { print int($3 * 1000) }' "$out.raw" | sort -n | \
+        awk -v t="$total" -v ok="$ok" -v h="$honest" '
+            { v[NR] = $1 }
+            END {
+                if (NR == 0) { print t, ok, -1, -1, h; exit }
+                p = int(NR * 0.9 + 0.5); if (p < 1) p = 1
+                print t, ok, v[int((NR + 1) / 2)], v[p], h
+            }' > "$out"
+    rm -f "$out.raw" "$out.yt"
+}
+
+# The servers to measure: the built-in ones, own servers with a DoH address, and the
+# servers podkop uses now when they are not in the list
+ap_list() {
+    local s doh name boot
+    echo "$AP_PROVIDERS"
+    for s in $(uci -q show dns-checker | grep '=custom_dns' | cut -d'.' -f2 | cut -d'=' -f1); do
+        doh=$(uci -q get "dns-checker.$s.doh")
+        [ -n "$doh" ] || continue
+        name=$(uci -q get "dns-checker.$s.name" | tr -d '|"\\\r\n')
+        boot=$(uci -q get "dns-checker.$s.boot" || echo "195.208.5.1")
+        echo "$s|${name:-$s}|$doh|$boot|$s"
+    done
+    for s in "$1" "$2"; do
+        case "$s" in
+            https://*)
+                fo_parse doh "$s"
+                echo "cur_$D_HOST|$D_HOST|$s|$(uci -q get podkop.settings.bootstrap_dns_server || echo 195.208.5.1)|$D_HOST"
+                ;;
+        esac
+    done
+}
+
+# Moves podkop to another primary server and checks that names resolve. Without an
+# answer in 30 s the previous server is put back
+ap_ready() {
+    local now last yesterday
+    now=$(date +%s)
+    last=$(cat "$BACKUP_DIR/autopick.last" 2>/dev/null || echo 0)
+    AP_PAUSE=0
+    [ "$1" != udp ] || return 0
+    if [ "${AP_TRIGGER:-}" = incident ] ||
+       { [ -n "$cur" ] && [ "${c_ok:-100}" -lt 50 ]; } ||
+       { [ "${c_f24:-0}" -ge 3 ] && [ "${b_f24:-1}" -eq 0 ]; }; then
+        [ $((now - last)) -ge 900 ] && return 0
+        AP_PAUSE=1
+        return 1
+    fi
+    [ $((now - last)) -ge 86400 ] || return 1
+    yesterday=$(date -d "@$((now - 86400))" +%F) || return 1
+    [ "$(cut -d'|' -f1,3-6 "$AP_PENDING" 2>/dev/null)" = "$3|$yesterday|$1|$2|$4" ]
+}
+
+ap_set_primary() {
+    local o_type o_server o_boot D_HOST D_PORT D_PATH proto="${3:-doh}"
+    o_type=$(uci -q get podkop.settings.dns_type)
+    o_server=$(uci -q get podkop.settings.dns_server)
+    o_boot=$(uci -q get podkop.settings.bootstrap_dns_server)
+    fo_allowed "$1" && fo_probe "$proto" "$1" "$2" && measurement_room || return 1
+    fo_busy && return 1
+    [ -z "$(uci changes podkop)" ] || return 1
+    if [ -n "$snapshot" ]; then ap_valid || return 1; fi
+    uci set podkop.settings.dns_type="$proto" &&
+        uci set podkop.settings.dns_server="$(pk_address "$proto" "$1")" &&
+        uci set podkop.settings.bootstrap_dns_server="$2" &&
+        uci commit podkop || return 1
+    if [ -n "$snapshot" ] && [ -f "$STATE_DIR/active" ]; then
+        fo_clear
+        rm -f "$STATE_DIR/fails"
+        return 0
+    fi
+    /etc/init.d/podkop restart >/dev/null 2>&1
+    if ! fo_wait_primary "$proto" "$1"; then
+        fo_reject "$1"
+        uci set podkop.settings.dns_type="$o_type"
+        uci set podkop.settings.dns_server="$(pk_address "$o_type" "$o_server")"
+        uci set podkop.settings.bootstrap_dns_server="$o_boot"
+        uci commit podkop
+        /etc/init.d/podkop restart >/dev/null 2>&1
+        fo_rollback_check "$o_type" "$o_server"
+        return 1
+    fi
+    # failures of the previous server must not keep the new one on hold
+    rm -f "$STATE_DIR/fails"
+    return 0
+}
+
+action_autopick() {
+    if bench_running || ! measurement_room; then measurement_busy; return 0; fi
+    mkdir -p "$STATE_DIR"
+    [ "$1" = "dry" ] && AP_DRY=1
+    if ap_running; then
+        echo "Автоподбор уже идёт"
+        return 0
+    fi
+    if [ -f "$AP_PID" ]; then ap_running && return 0; rm -f "$AP_PID"; fi
+    (set -C; echo $$ > "$AP_PID") 2>/dev/null || return 0
+    AP_TRIGGER="$1"
+    ap_run
+    rm -f "$AP_PID"
+}
+
+ap_run() {
+    if ! pidof sing-box >/dev/null 2>&1; then
+        ap_log skip "Podkop не запущен, подбор пропущен"
+        return 0
+    fi
+    local p_cur_srv snapshot
+    snapshot=$(ap_snapshot)
+    ap_valid || return 0
+    p_cur_srv=$(uci -q get podkop.settings.dns_server)
+    p_cur_srv=$(pk_url "$(uci -q get podkop.settings.dns_type)" "$p_cur_srv")
+    if [ "$AP_TRIGGER" = incident ]; then
+        ap_incident_due "$p_cur_srv" && measurement_room && ! bench_running || return 0
+        date +%s > "$BACKUP_DIR/incident.last.tmp" && mv -f "$BACKUP_DIR/incident.last.tmp" "$BACKUP_DIR/incident.last" || return 0
+    fi
+    if [ -f "$STATE_DIR/active" ] && [ "$AP_TRIGGER" != incident ] && ! fo_is_demoted "$p_cur_srv"; then
+        ap_log skip "Вместо основного DNS сейчас работает резервный, подбор пропущен"
+        return 0
+    fi
+
+    local p_type p_server dir
+    p_type=$(uci -q get podkop.settings.dns_type || echo "udp")
+    p_server=$(uci -q get podkop.settings.dns_server)
+    p_server=$(pk_url "$p_type" "$p_server")
+    fo_read
+    dir=$(mktemp -d /tmp/dns-autopick.XXXXXX) || return 1
+
+    ap_list "$p_server" "$FO_SERVER" | awk -F'|' 'NF == 5 && !seen[$3]++' | grep -v -E "^($AP_EXCLUDE)\|" > "$dir/list"
+    local id name url boot fam batch=0
+    while IFS='|' read -r id name url boot fam; do
+        ap_measure "$url" "$boot" "$dir/$id.m" &
+        batch=$((batch+1))
+        if [ $((batch % 2)) -eq 0 ]; then wait; fi
+    done < "$dir/list"
+    wait
+
+    if ! fo_locked ap_finish; then
+        rm -rf "$dir"
+        ap_log skip "Podkop занят, результаты замера отменены"
+    fi
+}
+
+ap_finish() {
+    if ! ap_valid || { [ "$AP_TRIGGER" = incident ] && [ "$(uci -q get dns-checker.autopick.enabled)" != 1 ]; }; then
+        rm -rf "$dir"
+        ap_log skip "Настройки или доступная память изменились, результат отменён"
+        return 0
+    fi
+
+    # good|score|low|id|name|url|boot|fam|median|answered
+    local t ok med p90 hon good score low pct fail24
+    while IFS='|' read -r id name url boot fam; do
+        t=0; ok=0; med=-1; p90=-1; hon=no
+        [ -s "$dir/$id.m" ] && read -r t ok med p90 hon < "$dir/$id.m"
+        [ -n "$AP_DRY" ] || echo "$id|auto|$t|$ok|$med|$p90" >> "$dir/history"
+        pct=0
+        [ "$t" -gt 0 ] && pct=$((ok * 100 / t))
+        good=0
+        if [ "$hon" = "yes" ] && [ "$med" -ge 0 ] && [ "$t" -gt 0 ] && [ $((ok * 100)) -ge $((t * AP_MIN_OK)) ]; then
+            good=1
+        fi
+        score=99999
+        [ "$med" -ge 0 ] && score=$(((3 * med + p90) / 4))
+        low=0
+        case " $AP_LOW " in *" $id "*) low=1 ;; esac
+        fo_is_demoted "$url" && low=2
+        fail24=$(fo_fails_recent "$url" 259200)
+        echo "$good|$score|$low|$id|$name|$url|$boot|$fam|$med|$pct|$fail24"
+    done < "$dir/list" > "$dir/res"
+    [ -n "$AP_DRY" ] || history_save "$dir/history"
+
+    local top
+    # busybox sort ignores the numeric modifier of -k, so scores are zero-padded
+    # and sorted as plain strings
+    top=$(grep '^1|' "$dir/res" | awk -F'|' '{ printf "%09d|%s\n", $2, $0 }' | sort | head -n 3 | cut -d'|' -f2- | awk -F'|' '{ printf "%s%s %s мс", (NR > 1 ? ", " : ""), $5, $2 }')
+    if [ -z "$top" ]; then
+        rm -rf "$dir"
+        ap_log error "Ни один DoH-сервер не прошёл проверку, настройки не тронуты"
+        return 0
+    fi
+
+    # the best primary server; NextDNS only when nothing else is good, demoted servers go last
+    local best b_score b_low b_name b_url b_boot b_fam b_f24
+    # A server that failed during the last three days is ranked after a clean one,
+    # regardless of speed; the demotion flag is the next tie-breaker.
+    best=$(grep '^1|' "$dir/res" | awk -F'|' '{ printf "%d|%d|%09d|%s\n", ($11 == 0 ? 0 : 1), $3, $2, $0 }' | sort | head -n 1 | cut -d'|' -f4-)
+    [ -n "$best" ] || best=$(grep '^1|' "$dir/res" | awk -F'|' '{ printf "%d|%09d|%s\n", $3, $2, $0 }' | sort | head -n 1 | cut -d'|' -f3-)
+    IFS='|' read -r good b_score b_low id b_name b_url b_boot b_fam med ok b_f24 << EOF
+$best
+EOF
+    local b_id="$id"
+
+    # the primary server at work now
+    local cur c_good=0 c_score=99999 c_low=0 c_ok=0 c_fam="" c_f24=0 reason=""
+    cur=$(awk -F'|' -v u="$p_server" '$6 == u' "$dir/res" | head -n 1)
+    if [ -n "$cur" ]; then
+        IFS='|' read -r c_good c_score c_low id name url boot c_fam med c_ok c_f24 << EOF
+$cur
+EOF
+    fi
+    if [ "$p_type" = dot ] && fo_probe dot "$p_server" && [ "$FO_MS" -lt 1500 ]; then
+        reason=""
+    elif [ "$p_type" != "doh" ]; then
+        reason="основной DNS работает не через DoH"
+    elif [ -z "$cur" ]; then
+        reason="основной DNS $p_server исключён из подбора"
+    elif [ "$c_ok" -lt 50 ]; then
+        reason="основной DNS $p_server почти не отвечает"
+    elif [ "$p_server" = "$b_url" ]; then
+        reason=""
+    elif [ "$AP_TRIGGER" = incident ]; then
+        reason="три сбоя за час"
+    elif [ "$c_low" -gt "$b_low" ]; then
+        reason="основной DNS $p_server нестабилен (частые сбои), приоритет понижен"
+    elif [ "$c_good" -ne 1 ]; then
+        reason="основной DNS $p_server отвечает не на все запросы ($c_ok%)"
+    elif [ "$c_f24" -gt 0 ] && [ "$b_f24" -eq 0 ]; then
+        reason="основной DNS $p_server сбоил за последние 3 суток ($c_f24 раз), есть стабильный $b_name ($b_score мс)"
+    elif [ "$c_score" -ge $((b_score * AP_RATIO)) ] && [ $((c_score - b_score)) -ge "$AP_MIN_GAIN" ]; then
+        reason="основной DNS $p_server вдвое медленнее $b_name ($c_score мс против $b_score мс)"
+    fi
+
+    # One line goes to the log at the end: kind (keep, pending, switch, error) and text
+    local p_fam="$c_fam" today kind="keep" msg="" became="стал"
+    [ -n "$AP_DRY" ] && became="стал бы"
+    today=$(date +%Y-%m-%d)
+    if [ -z "$reason" ]; then
+        [ -n "$AP_DRY" ] || rm -f "$AP_PENDING"
+    elif ! ap_ready "$p_type" "$p_server" "$b_id" "$b_url"; then
+        [ -n "$AP_DRY" ] || echo "$b_id|$b_name|$today|$p_type|$p_server|$b_url" > "$AP_PENDING"
+        kind="pending"
+        msg="$reason. Нужна победа того же кандидата два дня подряд и пауза 24 ч после смены."
+        [ "$AP_PAUSE" != 1 ] || msg="$reason. Пауза 15 минут после аварийной смены."
+    elif [ -z "$AP_DRY" ] && [ -f "$STATE_DIR/active" ] && ! ap_promote "$b_url"; then
+        ap_log skip "Сохраняем работающий резерв, смена основного DNS отложена"
+        rm -rf "$dir"
+        return 0
+    elif [ -n "$AP_DRY" ] || ap_set_primary "$b_url" "$b_boot"; then
+        [ -n "$AP_DRY" ] || rm -f "$AP_PENDING"
+        [ -n "$AP_DRY" ] || date +%s > "$BACKUP_DIR/autopick.last"
+        p_fam="$b_fam"
+        kind="switch"
+        msg="Основным $became $b_name, повод: $reason."
+    else
+        kind="error"
+        ap_log error "Не удалось подтвердить смену на $b_name, резерв не изменён"
+        rm -rf "$dir"
+        return 0
+    fi
+
+    # The backup server has to be reachable when the primary one is not, so it is of
+    # another family and NextDNS goes first while it is good and fast enough. It is
+    # changed only when the current one fails the check, is of the family of the
+    # primary one or is slow. The daemon reloads it on its next check.
+    local bb="" bb_name bb_url cb cb_good=0 cb_score=99999 cb_fam="" b_reason=""
+    grep "^1|" "$dir/res" | awk -F"|" -v f="$p_fam" '$8 != f' > "$dir/backup"
+    bb=$(awk -F"|" -v id="$AP_BACKUP_FIRST" -v max="$AP_BACKUP_MAX" '$4 == id && $2 <= max' "$dir/backup" | head -n 1)
+    [ -n "$bb" ] || bb=$(awk -F'|' '{ printf "%09d|%s\n", $2, $0 }' "$dir/backup" | sort | head -n 1 | cut -d'|' -f2-)
+    if [ -n "$bb" ]; then
+        IFS="|" read -r good b_score low id bb_name bb_url boot fam med ok << EOF
+$bb
+EOF
+        cb=$(awk -F"|" -v u="$FO_SERVER" '$6 == u' "$dir/res" | head -n 1)
+        if [ -n "$cb" ]; then
+            IFS="|" read -r cb_good cb_score low id name url boot cb_fam med ok << EOF
+$cb
+EOF
+        fi
+        if [ -z "$FO_SERVER" ]; then
+            b_reason="резервного не было"
+        elif [ "$FO_TYPE" != "doh" ]; then
+            b_reason="резервный работал не через DoH"
+        elif [ "$FO_SERVER" = "$bb_url" ]; then
+            b_reason=""
+        elif [ "$cb_good" -ne 1 ]; then
+            b_reason="резервный $FO_SERVER не прошёл проверку"
+        elif [ "$cb_fam" = "$p_fam" ]; then
+            b_reason="резервный от того же сервиса, что и основной"
+        elif [ "$cb_score" -gt "$AP_BACKUP_MAX" ]; then
+            b_reason="резервный отвечает за $cb_score мс"
+        fi
+        if [ -n "$b_reason" ]; then
+            if [ -z "$AP_DRY" ]; then
+                fo_save doh "$bb_url"
+                fo_setup >/dev/null 2>&1
+            fi
+            [ "$kind" = "keep" ] && kind="switch"
+            msg="${msg:+$msg }Резервным $became $bb_name, повод: $b_reason."
+        fi
+    fi
+
+    ap_log "$kind" "Лучшие: $top. ${msg:-Текущие серверы в порядке, ничего не менялось.}"
+    rm -rf "$dir"
+}
+
+# Starts the measurement from the page; it takes longer than a LuCI call may wait
+action_autopick_start() {
+    if bench_running || ! measurement_room; then measurement_busy; return 0; fi
+    mkdir -p "$STATE_DIR"
+    if ap_running; then
+        echo '{"status": "running"}'
+        return 0
+    fi
+    # the run writes its own pid
+    "$0" autopick < /dev/null > /dev/null 2>&1 &
+    echo '{"status": "started"}'
+}
+
+# Writes the line of the daily run into the crontab of root, or removes it
+ap_cron() {
+    local tab="/etc/crontabs/root" en tm h m
+    en=$(uci -q get dns-checker.autopick.enabled || echo 0)
+    tm=$(uci -q get dns-checker.autopick.time || echo "$AP_TIME_DEFAULT")
+    h=$(echo "${tm%%:*}" | sed 's/^0\(.\)/\1/')
+    m=$(echo "${tm#*:}" | sed 's/^0\(.\)/\1/')
+    mkdir -p /etc/crontabs
+    touch "$tab"
+    grep -v -F "$AP_MARK" "$tab" > "$tab.dns-checker"
+    [ "$en" = "1" ] && echo "$m $h * * * /usr/bin/dns-checker-engine autopick >/dev/null 2>&1 $AP_MARK" >> "$tab.dns-checker"
+    if ! cmp -s "$tab" "$tab.dns-checker"; then
+        mv -f "$tab.dns-checker" "$tab"
+        /etc/init.d/cron restart >/dev/null 2>&1
+    else
+        rm -f "$tab.dns-checker"
+    fi
+}
+
+action_autopick_set() {
+    local en="$1" tm="$2"
+    case "$en" in 0|1) ;; *) en=0 ;; esac
+    case "$tm" in
+        [0-9]:[0-5][0-9]|[01][0-9]:[0-5][0-9]|2[0-3]:[0-5][0-9]) ;;
+        *)
+            echo '{"status": "error", "message": "Время нужно указать как ЧЧ:ММ"}'
+            return 0
+            ;;
+    esac
+    uci set dns-checker.autopick=autopick
+    uci set dns-checker.autopick.enabled="$en"
+    uci set dns-checker.autopick.time="$tm"
+    uci commit dns-checker
+    ap_cron
+    echo '{"status": "ok"}'
+}
+
+# ------------------------------------------------------------------------------
+# Action: Apply Primary Podkop DNS
+# ------------------------------------------------------------------------------
+action_apply_primary() {
+    local snapshot=""
+    if ap_set_primary "$2" "${3:-195.208.5.1}" "${1:-udp}"; then
+        echo '{"status":"ok","message":"DNS Podkop проверен."}'
+    else
+        echo '{"status":"error","message":"Смена DNS не подтверждена. Проверьте текущее состояние Podkop."}'
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# Action: Apply Backup Podkop DNS (podkop is not restarted)
+# ------------------------------------------------------------------------------
+action_apply_backup() {
+    fo_load
+    fo_save "$1" "$2"
+    fo_setup >/dev/null 2>&1
+    echo '{"status": "ok", "message": "Резервный DNS Podkop успешно применен."}'
+}
+
+# ------------------------------------------------------------------------------
+# Action: Apply Dual Router WAN DNS
+# ------------------------------------------------------------------------------
+action_apply_wan() {
+    local wan1="$1"
+    local wan2="$2"
+
+    uci -q del network.wan.dns
+    if [ -n "$wan1" ] && [ "$wan1" != "auto" ] && [ "$wan1" != "none" ]; then
+        uci -q add_list network.wan.dns="$wan1"
+    fi
+    if [ -n "$wan2" ] && [ "$wan2" != "auto" ] && [ "$wan2" != "none" ]; then
+        uci -q add_list network.wan.dns="$wan2"
+    fi
+    uci commit network
+    /etc/init.d/dnsmasq restart >/dev/null 2>&1
+    echo '{"status": "ok", "message": "DNS роутера (WAN) успешно применен."}'
+}
+
+# ------------------------------------------------------------------------------
+# Action: Apply All Settings (Consolidated)
+# ------------------------------------------------------------------------------
+action_apply() {
+    local proto1="$1"
+    local primary="$2"
+    local boot="$3"
+    local proto2="$4"
+    local backup="$5"
+    local wan1="$6"
+    local wan2="$7"
+
+    [ -z "$proto1" ] && proto1="udp"
+    [ -z "$boot" ] && boot="195.208.5.1"
+    [ -z "$proto2" ] && proto2="udp"
+
+    local old_type old_addr
+    old_type=$(uci -q get podkop.settings.dns_type)
+    old_addr=$(uci -q get podkop.settings.dns_server)
+    fo_busy && return 1
+    [ -z "$(uci changes podkop)$(uci changes network)$(uci changes dns-checker)" ] &&
+        measurement_room && fo_probe "$proto1" "$primary" "$boot" || return 1
+    # Snapshot config
+    tar -czf "$BACKUP_DIR/pre_apply_backup.tar.gz" \
+        /etc/config/podkop \
+        /etc/config/network \
+        /etc/config/dhcp \
+        /etc/config/dns-checker 2>/dev/null || return 1
+
+    # 1. Podkop Primary
+    uci set podkop.settings.dns_type="$proto1"
+    uci set podkop.settings.dns_server="$(pk_address "$proto1" "$primary")"
+    uci set podkop.settings.bootstrap_dns_server="$boot"
+
+    # 2. Podkop Backup
+    uci commit podkop
+    fo_load
+    fo_save "$proto2" "$backup"
+
+    # 3. Router WAN Dual DNS
+    uci -q del network.wan.dns
+    if [ -n "$wan1" ] && [ "$wan1" != "auto" ] && [ "$wan1" != "none" ]; then
+        uci -q add_list network.wan.dns="$wan1"
+    fi
+    if [ -n "$wan2" ] && [ "$wan2" != "auto" ] && [ "$wan2" != "none" ]; then
+        uci -q add_list network.wan.dns="$wan2"
+    fi
+    uci commit network
+
+    /etc/init.d/dnsmasq restart >/dev/null 2>&1
+    /etc/init.d/podkop restart >/dev/null 2>&1
+    sleep 2
+    fo_setup >/dev/null 2>&1
+
+    if fo_wait_primary "$proto1" "$primary"; then
+        echo '{"status": "ok", "message": "Все настройки DNS успешно применены и проверены."}'
+    else
+        restore_configs "$BACKUP_DIR/pre_apply_backup.tar.gz"
+        /etc/init.d/dnsmasq restart >/dev/null 2>&1
+        /etc/init.d/podkop restart >/dev/null 2>&1
+        fo_setup >/dev/null 2>&1
+        fo_rollback_check "$old_type" "$old_addr" || return 1
+        echo '{"status":"error","message":"Сбой после замены DNS. Прежняя связь восстановлена."}'
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# Entrypoint Router
+# ------------------------------------------------------------------------------
+case "$1" in
+    history) action_history ;;
+    site) action_site "$2" "$3" "$4" "$5" || echo '{}' ;;
+    test)
+        action_test
+        ;;
+    test_start)
+        action_test_start
+        ;;
+    test_result)
+        action_test_result
+        ;;
+    status)
+        action_status
+        ;;
+    leak_test)
+        action_leak_test
+        ;;
+    check_update)
+        action_check_update
+        ;;
+    add_custom)
+        action_add_custom "$2" "$3" "$4" "$5" "$6" "$7"
+        ;;
+    del_custom)
+        action_del_custom "$2"
+        ;;
+    backup)
+        action_backup
+        ;;
+    restore)
+        fo_manual action_restore
+        ;;
+    update)
+        action_update
+        ;;
+    apply_primary)
+        fo_manual action_apply_primary "$2" "$3" "$4"
+        ;;
+    apply_backup)
+        fo_manual action_apply_backup "$2" "$3"
+        ;;
+    apply_wan)
+        action_apply_wan "$2" "$3"
+        ;;
+    apply)
+        fo_manual action_apply "$2" "$3" "$4" "$5" "$6" "$7" "$8"
+        ;;
+    failover_check)
+        fo_locked action_failover_check
+        ;;
+    failover_daemon)
+        action_failover_daemon
+        ;;
+    failover_setup)
+        fo_locked fo_setup "$2"
+        ;;
+    autopick)
+        action_autopick "$2"
+        ;;
+    autopick_start)
+        action_autopick_start
+        ;;
+    autopick_set)
+        action_autopick_set "$2" "$3"
+        ;;
+    *)
+        echo "Usage: $0 {test|test_start|test_result|status|leak_test|check_update|add_custom|del_custom|backup|restore|update|apply_primary|apply_backup|apply_wan|apply|failover_check|failover_setup|autopick [dry]|autopick_start|autopick_set <0|1> <HH:MM>}"
+        exit 1
+        ;;
+esac
